@@ -50,6 +50,7 @@
 | `nickname` | string | 否 | 主页显示名；未知留空字符串 |
 | `gender` | string | 是 | 性别枚举：`female` / `male` / `unknown`（未设置或无标识） |
 | `region` | string | 否 | 公开显示的地区/IP 属地；未知留空字符串。属地不等于籍贯 |
+| `bio` | string | 否 | 个人简介/签名（主页"关于我"等公开自述）；无简介或未采集留空字符串，不做改写 |
 | `verifiedAt` | string | 是 | 本次核查日期，`YYYY-MM-DD` |
 | `sourceRefs` | string[] | 否 | 来源帖子/内容 ID，便于回溯 |
 | `note` | string | 否 | 补充说明，如"主页无性别标识" |
@@ -77,7 +78,7 @@
 ## 唯一性与更新规则
 
 - 唯一键：`platform + accountId`，重复条目应合并而非追加。
-- 再次核查同一账号时，更新对应条目的 `gender`、`region`、`nickname`、`verifiedAt`，并把新的 `sourceRefs` 并入。
+- 再次核查同一账号时，更新对应条目的 `gender`、`region`、`nickname`、`bio`、`verifiedAt`，并把新的 `sourceRefs` 并入。
 - 缓存只存公开属性，不保存密码、私信、Cookie、会话等敏感信息。
 - 地区/属地可能随登录环境变化，长期未核查的条目可标注 `verifiedAt` 供判断时效。
 
