@@ -22,6 +22,7 @@ my-data/
 │   ├── kids-point-format.md           # kids-point 格式索引
 │   ├── my-quant-strategy-format.md    # my-quant 策略格式索引
 │   ├── host-disk-info-format.md       # 主机与磁盘信息格式（home_cloud 采集）
+│   ├── mqtt-config-string-format.md   # MQTT 连接配置字符串（mqtthub 风格 key=value&…，跨系统交换格式）
 │   ├── dir-struct-manifest-format.md  # 目录结构清单（dir-struct-gen 生成 / FluentOS 文件管理器读取）
 │   ├── bookkeeping-format.md          # onenav 记账应用格式索引
 │   ├── chat-record-format.md         # 聊天记录保存格式（home_cloud download_chat_media）
@@ -71,6 +72,7 @@ my-data/
 | my-quant | 策略管理与条件单 | [my-quant-strategy-format.md](./my-quant-strategy-format.md) |
 | [FluentOS-On-Web](https://github.com/weijia/FluentOS-On-Web)（dir-struct-gen / 文件管理器） | 本地目录结构清单（RemoteStorage 形态 B manifest，文件夹树 + 标签，只读） | [dir-struct-manifest-format.md](./dir-struct-manifest-format.md) |
 | [zen-fs-config-admin](https://github.com/weijia/zen-fs-config-admin)（配置同步组 / 配置仓） | 配置同步组后端配置字符串（`type:id:key=value,…` 一行文本化的 BackendDescriptor） | [config-sync-backend-format.md](./config-sync-backend-format.md) |
+| [mqtthub](https://github.com/weijia/mqtthub) / [mqtt-crypto-client](https://github.com/weijia/mqtt-crypto-client) | MQTT 连接配置字符串（`key=value&…` 一行文本化，可粘贴/进 URL；密码字段 `password` 对应库内 `secret`，与 CryptoJS AES 互通） | [mqtt-config-string-format.md](./mqtt-config-string-format.md) |
 
 ## WebDAV 同步
 
