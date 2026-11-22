@@ -33,7 +33,8 @@ interface BackendDescriptor {
 
 **配置字符串（config string）** 就是上述 `BackendDescriptor` 的**一行文本化形式**，用于
 在 UI 里复制 / 粘贴导入单个后端（例如把一台机器的配置仓后端原样迁到另一台）。它不是网络
-协议，也不是持久化格式——持久化仍以 JSON（`backends` 数组）保存；配置字符串只是便捷交换格式。
+协议，也不是持久化格式——持久化是**每后端一个 JSON 文件** `/.meta/backends/{id}.json`
+（见第 8 节）；配置字符串只是便捷交换格式。
 
 ## 2. 通用格式
 
@@ -169,9 +170,13 @@ InMemory:mem-1
 
 ## 6. 与持久化格式的关系
 
-配置仓的持久化仍是以 JSON 保存的 `BackendDescriptor[]`（位于配置仓 meta 中，键 `backends`）：
-`{ id, type, options, description }`。配置字符串只是其中**单条记录**的文本交换形式，二者字段
-一一对应，可无损互转（空值 / `desc` 特殊处理见上）。
+配置仓的持久化是**每个后端一个 JSON 文件** `/.meta/backends/{id}.json`，内容即
+`BackendDescriptor`（`{ id, type, options, description }`）。配置字符串只是其中**单条记录**的
+文本交换形式，二者字段一一对应，可无损互转（空值 / `desc` 特殊处理见上）。
+
+0.6.x 曾把全部后端放在单个 `.meta/backends.json` 的 `backends` 数组里，现已改为一后端一文件；
+配置同步组与数据同步组**共用** `.meta/backends/` 作为各自拓扑的**唯一权威**。完整仓内布局、
+各类描述符 JSON 与序列化规则见第 8 节。
 
 ## 7. 数据同步组（data-sync group）的扩展
 
@@ -201,3 +206,144 @@ RemoteStorage:rs-data:href=weijia@5apps.com,token=rs_xxxx,basePath=/my-data/,des
 > `zen-fs-config-admin` 的 `DataGroupsPage`（组内后端列表的 ⧉ 按钮、加后端 / 建组弹窗的导入框），
 > 与配置同步组 `BackendsPage` 的能力一致；底层都是 `backend-config-string.ts` 的
 > `serializeBackend` / `deserializeBackend`（已兼容 `AppDataBackendDescriptor`）。
+>
+> **权威关系**：数据组后端拓扑的唯一权威是数据组**自己**的 `/.meta/backends/{id}.json`；
+> 配置组的 `/.config/app-data-groups/{appId}/{id}.json` 只是「登记 + 引导副本」，结构见第 8 节。
+
+---
+
+## 8. 同步组仓内数据结构
+
+> 事实源：[zen-fs-config](https://github.com/weijia/zen-fs-config) 0.7.4 的 `src/`
+> （`group-meta.ts` / `config-repo.ts` / `types.ts` / `canonical-json.ts`）与
+> `SYNC-GROUP-UNIFICATION.zh-CN.md`。
+> 本节描述**同步组自身的仓内布局**，不是 `my-data` 的业务数据目录：业务数据放在数据同步组
+> 的组根之下（如 `app_data/`、`stocks/`），由数据组后端同步。
+
+### 8.1 目录树
+
+```
+/
+├── {appId}/                       # 应用私有配置（双向同步）
+├── shared/                        # 跨应用共享配置（双向同步）
+├── nodes/{nodeId}/                # 节点本地配置（双向同步）
+├── .meta/                         # 通用元数据区：两组共用，参与同步
+│   ├── group.json                 # 统一组描述符（每组一份）
+│   ├── backends/{id}.json         # ★ 该组后端拓扑的唯一权威，每后端一文件
+│   ├── tombstones/{encoded}.json  # ★ 删除状态唯一凭据
+│   ├── versions/{encoded}.json    # 数据组版本记录（features.versions 开启时）
+│   ├── conflicts/{id}/            # 冲突归档：meta.json + source + target (+ resolved)
+│   ├── .deleted/                  # 历史墓碑：不读不写，按普通内容对待
+│   └── .conflicts/                # 旧冲突归档：只读回退
+├── .config/                       # 仅配置同步组承载；数据组同步时排除
+│   ├── group-type                 # 纯文本 "config-sync" / "data-sync"（connect 探测用）
+│   ├── config-sync-group.json     # 配置组显示名
+│   ├── app-data-groups/{appId}/{id}.json  # ★ 数据组登记 + 引导副本（唯一写入位置）
+│   └── backends/                  # 历史位置（0.6.x）：不读，仅删除时尽力清理
+└── <业务数据文件>                 # 数据同步组内的 my-data 业务文件
+```
+
+- 配置同步组同步整棵 `/`；数据同步组的 pair 排除 `/.config`、`/nodes`、`/shared`，
+  `.meta/` 保留在同步区（组 fs 隐藏并拒写 `.meta/`、`.config/`，隐藏 ≠ 不同步）。
+- 历史路径**只读回退**：`/.meta/group-type`（初始化时新、旧两处都写）、
+  `/.meta/config-sync-group.json`、`/.meta/app-data-groups/{appId}/{id}.json`、
+  `/.meta/.conflicts/`、旧点文件形式的版本 sidecar `.{name}.version`。
+- 配置组与数据组是同一基座上的两个**能力位**（`configHost` / `appData`），不是包含关系；
+  数据组一律由配置组以 `app-data-groups` 纳管创建，无独立顶层入口。
+
+### 8.2 各类 JSON 的数据结构
+
+```ts
+// .meta/group.json —— 每组一份；新写恒为 schemaVersion 2，不写 updatedAt
+interface GroupDescriptor {
+  schemaVersion: 1 | 2;            // 读到 1 按同一语义处理，下次内容变化就地升级
+  kind: 'config' | 'data';         // 注意不是 'config-sync' / 'data-sync'
+  id?: string;                     // 配置组固定 'config'；数据组为 groupId
+  name?: string;                   // 显示名；id 才是稳定标识
+  features?: Partial<SyncGroupFeatures>;
+}
+interface SyncGroupFeatures {
+  tombstones: boolean; versions: boolean; conflicts: boolean;
+  configHost: boolean; appData: boolean;
+}
+// 默认值：配置组 = {tombstones:true, versions:true, conflicts:true, configHost:true, appData:false}
+//         数据组 = {tombstones:true, versions:false, conflicts:false, configHost:false, appData:true}
+//         数据组 versions / conflicts 可按需开启（会带来额外远端写入）
+```
+
+```ts
+// .meta/backends/{id}.json —— 后端拓扑唯一权威（配置组与数据组共用此位置）
+interface BackendDescriptor {        // 即第 1 节的结构，字段表见第 3 节
+  id: string;                        // 组内唯一，且作为文件名：禁止 / \ ..
+  type: string;
+  options: Record<string, unknown>;  // 类型专属连接字段（含凭据）
+  description?: string;
+}
+interface AppDataBackendDescriptor { // 数据组后端多两个可选字段
+  id: string; type: string; options: Record<string, unknown>;
+  accountBackendId?: string;         // 复用某个配置组后端的账号字段（见第 7 节）
+  description?: string;
+  createdAt?: number;                // 去重时保留最老者；不参与「是否需写」比较
+}
+```
+
+```ts
+// .config/app-data-groups/{appId}/{id}.json —— 数据组登记 + 引导副本
+interface AppDataGroupDescriptor {
+  id: string;
+  groupType: 'data-sync';
+  name?: string;
+  features?: Partial<SyncGroupFeatures>;
+  backends: AppDataBackendDescriptor[];  // 长期保留、不删除
+}
+
+// .config/config-sync-group.json
+interface ConfigSyncGroupDescriptor { groupType: 'config-sync'; name?: string; }
+```
+
+**权威关系（互操作关键）**：数据组的后端拓扑以**它自己**的 `.meta/backends/{id}.json` 为
+唯一权威；配置组的 `app-data-groups` 描述符只是**引导副本**，用于「新设备只有配置组凭据」
+和「数据组本地还没有 `.meta/backends/`」两种场景，回刷时按规范化投影字节比较（相同不写）。
+同一 backend id 上「墓碑 vs 描述符条目」冲突时**墓碑优先**。
+
+### 8.3 墓碑 / 版本 / 冲突
+
+**元数据文件名编码**：路径去掉前导 `/`，`/` 换成 `__`、`.` 换成 `++`，再追加 `.json`。
+例如 `/a/b.json` → `.meta/tombstones/a__b++json.json`。
+
+```ts
+// .meta/tombstones/{encoded}.json —— 删除状态的唯一凭据
+interface TombstoneMeta {
+  path: string;                      // 被删文件的绝对路径
+  deletedAt: number;                 // 删除时刻（ms）
+  deletedBy: string;                 // 发起删除的后端 id
+  confirmedBy: string[];             // 已确认删除的后端 id
+}
+```
+
+- **墓碑失效规则**：删除之后同一路径又被写入（mtime 晚于 `deletedAt` + 3s 容差，典型如
+  同步工具 `.sync.lock` 每轮删后重建）→ 删除意图视为已被写操作撤销：保留文件、删除该墓碑
+  并刷新同步排除列表。`.mtime` / `.keep` 等后端内部占位文件不适用此规则。
+- **版本记录**：配置组写数据文件旁的 `<name>.version`（`db.json` → `db.json.version`，
+  **不带前导点**），内容 `{ version, hash: "sha256:<hex>", author, timestamp }`；仅内容哈希
+  变化时才 +1。数据组开启 `features.versions` 时把等价记录写到 `.meta/versions/{encoded}.json`。
+- **冲突归档**：`.meta/conflicts/{id}/meta.json` =
+  `{ conflictPath, timestamp, sourceAuthor, targetAuthor, sourceVersion, targetVersion,
+  resolvedStrategy?, sourceBackupPath, targetBackupPath, resolvedBackupPath? }`；同目录
+  `source` / `target`（解决后另有 `resolved`）为双方内容快照。
+
+### 8.4 规范化 JSON 序列化（跨设备必须字节一致）
+
+会随同步走、需要判断「内容相同则不写」的描述符，写出前必须规范化：
+
+1. **固定字段顺序**：`group.json` = `schemaVersion, kind, id, name, features`；后端描述符 =
+   `id, type, options, accountBackendId, description, createdAt`；数据组描述符 =
+   `id, groupType, name, features, backends`；`features` =
+   `tombstones, versions, conflicts, configHost, appData`。未知字段按 key 升序追加在后。
+2. `backends` 数组按 `id` 升序；`options` 及其它自由对象递归按 key 升序（逐 code unit 比较，
+   不用本地化排序、不做 Unicode 归一化）。
+3. 2 空格缩进、`\n` 换行、UTF-8 无 BOM、**结尾不加换行**；`undefined` 字段丢弃（不以 `null` 泄漏）。
+4. 「是否需写」比较的是**投影字节**：`createdAt` 不参与比较，用 `min(existing, incoming)` 收敛；
+   不持久化任何内容哈希 / revision 字段（避免自指回环）。
+
+> 否则两台设备会写出「语义相同、字节不同」的文件，互相触发写入、形成无限同步。

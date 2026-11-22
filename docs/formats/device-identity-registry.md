@@ -1,0 +1,189 @@
+# 设备身份注册表（Device Identity Registry）
+
+本文定义一份**跨系统的设备身份归并表**：把同一个真实设备在不同系统里出现的不同名字，统一指向一个规范设备实体，从而支持双向查询「这个名字是哪台设备」与「这台设备在所有系统里都叫什么」。
+
+> 这是**新增的格式定义**，目前尚未有生产者/消费者实现；"由谁维护写入"与"自动归并策略"尚未得出结论，见第 8 节。本文只定义数据结构与查询语义，不假定任何写入方的实现细节。
+
+---
+
+## 1. 要解决的问题
+
+同一个真实设备，在不同系统里以不同名字出现：
+
+- dir-struct-gen 清单里是 `source = os.hostname()` 和卷分片名 `<volumeId>.<time>.json`
+- home_cloud 遥测里是 `device_uuid`、`host_name`、SMART `serial`
+- zen-fs-config 后端描述符里是后端 `id` 和显示名 `name` / `label`
+- drive-cache 条目里是目录名 `<backend>-<n>`、`label`、以及导入卷时带上的 `volumeId`
+- Windows 逻辑盘里是盘符 `C:`、NTFS 卷标 `VolumeName`
+
+这些名字各自绑定到不同身份、互不统一（见 [disk-data-overview.md](./disk-data-overview.md) 第 3 节）。注册表把它们作为 **alias** 挂到同一个规范设备实体上，各系统自身的格式与内部键不变——注册表是**旁路索引**，不改动任何现有数据文件。
+
+---
+
+## 2. 规范设备 ID 的选择（已确认原则）
+
+**复用现有稳定标识，不新建独立 UUID。** 按设备粒度选择规范 ID，优先级如下：
+
+| 设备类型 `type` | 规范 ID 取值 | 来源 | 为什么用它 |
+|----------------|-------------|------|-----------|
+| `volume`（磁盘卷） | `volumeId` | 盘根 `.dir-struct-id`（UUID v4） | 跨 OS / 跨协议稳定，已是文件语义层主键 |
+| `host`（主机） | `device_uuid` | `UfsConfig.get_device_uuid()` | 主机级稳定标识，遥测体系已使用 |
+| `network`（网络网盘） | 后端 `id` | zen-fs-config 后端描述符 `backends/{id}.json` 的 `id`（组内唯一，如 `webdav-<时间戳>`） | 网盘没有 volumeId / device_uuid；后端 `id` 是唯一稳定标识，`name` / `label` 只是显示名 |
+
+`volumeId` 优先于 `device_uuid`：当一条记录同时具备两者时，以卷身份入表，`device_uuid` 作为 alias / link 保留。
+
+**粒度不可混用**：`volumeId` 是卷级、`device_uuid` 是主机级、后端 `id` 是网盘级；三者不能直接互相替代。跨粒度的对应关系（一台主机挂了哪些卷、一个网盘对应哪个本机条目）用 `links` 与共享 alias 表达，不靠改写规范 ID。
+
+---
+
+## 3. 存储位置（已确认原则）
+
+**存于 zen-fs-config 配置键**，与 `/drive-cache` 同一模式，随配置同步组在各设备间分发。
+
+- 专用 appId：`device-registry`
+- 配置键：`/identities`
+- 实际配置路径：`/device-registry/identities`（zen-fs-config 的 `setConfig(path)` 写入 `/${appId}${path}`）
+- 顶层结构：`{ v: 1, updatedAt: <ISO8601>, devices: [ … ] }`
+
+> 注意：`device-registry` 这个 appId 与 `/identities` 键是本次格式定义提出的约定，**当前尚未在 zen-fs-config 侧注册或写入**，属于待办，不是已有事实。
+
+---
+
+## 4. 数据结构
+
+### 4.1 设备实体 `devices[]`
+
+```json
+{
+  "v": 1,
+  "updatedAt": "2026-11-22T10:00:00.000Z",
+  "devices": [
+    {
+      "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+      "type": "volume",
+      "primaryName": "Backup-8TB",
+      "aliases": [
+        { "value": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "kind": "volumeId", "source": "dir-struct-gen" },
+        { "value": "backup", "kind": "volumeLabel", "source": "home_cloud" },
+        { "value": "WD-WX11A80E1234", "kind": "serial", "source": "home_cloud" },
+        { "value": "E:", "kind": "driveLetter", "source": "home_cloud" }
+      ],
+      "links": {
+        "deviceUuid": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+        "hostnames": ["nas-host"],
+        "backendIds": []
+      },
+      "updatedAt": "2026-11-22T10:00:00.000Z"
+    }
+  ]
+}
+```
+
+### 4.2 字段定义
+
+| 字段 | 类型 | 必需 | 说明 |
+|------|------|------|------|
+| `v` | number | 是 | 格式版本，当前 `1` |
+| `updatedAt` | string | 是 | 整表最近更新时间，ISO 8601 |
+| `devices[].id` | string | 是 | 规范设备 ID，按第 2 节规则取值；表内唯一 |
+| `devices[].type` | enum | 是 | `volume` / `host` / `network` |
+| `devices[].primaryName` | string | 是 | 规范显示名，仅用于展示，不参与身份判定 |
+| `devices[].aliases` | array | 是 | 该设备的所有已知名字，见 4.3 |
+| `devices[].links` | object | 否 | 指向其他粒度实体的软关联，见 4.4 |
+| `devices[].updatedAt` | string | 是 | 该实体最近更新时间，ISO 8601 |
+
+### 4.3 alias 对象
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `value` | string | 名字的原值，**不做 sanitize**；`volumeKey` 之类安全化形式也要保留原始值可回溯 |
+| `kind` | enum | 名字种类，见下表 |
+| `source` | string | 来自哪个系统 / 格式（`dir-struct-gen` / `home_cloud` / `zip-browser` / `zen-fs-config` / `user`） |
+| `observedAt` | string | 可选，最近一次观察到该名字的时间，ISO 8601 |
+
+`kind` 枚举与来源对应关系：
+
+| `kind` | 名字来源 | 出处格式 |
+|--------|---------|---------|
+| `volumeId` | `.dir-struct-id` UUID | [dir-struct-manifest-format.md](./dir-struct-manifest-format.md)、[file-list-format.md](./file-list-format.md) |
+| `volumeKey` | `sanitizeKey(volumeId)` | file-tags / folder-deepen 文件名前缀 |
+| `serial` | 磁盘 SMART `SerialNumber` | [host-disk-info-format.md](./host-disk-info-format.md) |
+| `deviceUuid` | `UfsConfig.get_device_uuid()` | host-disk-info 遥测 |
+| `hostname` | `os.hostname()` / `host_name` / `device_name` / `source` / `part.id` | 清单、file-list、遥测 |
+| `volumeLabel` | NTFS `VolumeName` | host-disk-info 逻辑盘 |
+| `driveLetter` | `C:` 等盘符 | 遥测 `logical_disks[]`、file-list `letter` |
+| `backendId` | 后端描述符 `id` | [config-sync-backend-format.md](./config-sync-backend-format.md) |
+| `backendName` | 后端 `name` / `label` | config-sync-backend-format.md |
+| `cacheDir` | drive-cache 目录名 `<backend>-<n>` | [drive-cache-format.md](./drive-cache-format.md) |
+| `cacheLabel` | drive-cache `info.json` 的 `label` | drive-cache-format.md |
+| `webUuid` | 浏览器节点 `uuid` / `web-uuid` | [ufs-nodes-remotestorage-format.md](./ufs-nodes-remotestorage-format.md) |
+| `other` | 其他自定义名字 | — |
+
+> `webUuid` 属于远程控制体系，与主机/磁盘身份无关，仅在用户明确要求把节点与设备关联时才写入；默认不要写。
+
+### 4.4 links 对象
+
+`links` 表达跨粒度软关联，不参与身份判定，字段均为可选：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `deviceUuid` | string | 该卷所属主机的 `device_uuid`（`volume` 类型用） |
+| `hostnames` | string[] | 观察到该卷时的主机名集合 |
+| `volumeIds` | string[] | 该主机挂载的卷（`host` 类型用） |
+| `backendIds` | string[] | 关联的 zen-fs-config 后端 id |
+| `cacheDirs` | string[] | 关联的 drive-cache 目录名 |
+
+---
+
+## 5. 查询语义
+
+1. **正向（名字 → 设备）**：给定 `value`（必要时带 `kind` / `source` 缩小范围），在所有 `aliases` 中查找，返回唯一 `devices[].id` 与实体。
+2. **反向（设备 → 所有名字）**：给定 `id`，返回该实体全部 `aliases`，可按 `kind` / `source` 分组展示。
+3. **跨粒度展开**：从 `host` 出发经 `links.volumeIds` 得到其下所有卷；从 `volume` 出发经 `links.deviceUuid` 得到主机。
+4. **别名不参与各系统内部 join**：各系统仍用自己的键（清单用 volumeId、遥测用 serial + device_uuid、配置用路径）。注册表只提供查询与展示层的归并，不要求改写任何现有数据。
+
+---
+
+## 6. 唯一性与冲突（结论性规则）
+
+- 同一 `value` + `kind` 组合在**整表内最多指向一个** `id`。
+- 写入前若发现同一 `value` + `kind` 已指向另一个 `id`，**不得自动归并**：标记冲突并交由用户/上层工具裁决。冲突不是已定义需求的具体处理流程，见第 8 节。
+- 同一设备的多个 alias 值可以相同但 `kind` 不同（例如盘符名恰好等于某主机 alias），因为 `kind` 参与判重。
+
+---
+
+## 7. 与现有格式的关系
+
+| 现有格式 | 提供的名字 | 在注册表中的角色 |
+|---------|-----------|----------------|
+| dir-struct-manifest v2 | `volumeId`、`source`、`part.id`、目录节点 `tags` | 卷的规范 ID 与 hostname alias |
+| file-list | `volumeId`、`letter`、`source` | 复用卷 ID，补充盘符 alias |
+| host-disk-info（遥测） | `device_uuid`、`host_name`、SMART `serial`、`VolumeName`、盘符 | 主机规范 ID、serial / volumeLabel / driveLetter alias |
+| config-sync-backend | 后端 `id`、`name` / `label` | 网盘规范 ID 与显示名 alias |
+| drive-cache | `volumeId`、`backend`、`label` | 网络卷 / 网盘的 cacheDir / cacheLabel alias |
+
+注册表是**只读旁路**：现有格式不需要新增字段即可接入，只需把各自已有的名字登记为 alias。
+
+---
+
+## 8. 尚未得出结论的事项
+
+以下事项**本次未形成结论**，不得视为已定义需求：
+
+1. **由谁维护写入**：注册表由哪个组件（dir-struct-gen / 采集器 / zip-browser / 独立工具）在何时写入、是否需要人工确认，尚未确定。
+2. **自动归并策略**：新发现一个 alias 时，是自动挂到已有设备、还是进入待确认队列，尚未确定；自动归并的置信规则（例如 serial 相同即视为同一卷）也未确定。
+3. **`device-registry` appId 的注册**：需在 zen-fs-config 侧实际注册该 appId 与 `/identities` 键，当前尚未实现。
+4. **冲突裁决流程**：第 6 节只规定「不自动归并」，具体如何裁决、由谁裁决未定义。
+5. **遥测补 `volumeId`**：[disk-data-overview.md](./disk-data-overview.md) 第 5 节提到的采集侧改造仍是待办；在补齐之前，遥测只能通过 serial / deviceUuid alias 与注册表关联。
+
+---
+
+## 数据来源
+
+- [disk-data-overview.md](./disk-data-overview.md)：身份标识对照与断点分析
+- [host-disk-info-format.md](./host-disk-info-format.md)：`device_uuid`、SMART `serial`、`VolumeName`、盘符
+- [dir-struct-manifest-format.md](./dir-struct-manifest-format.md)：`.dir-struct-id` / `volumeId`、合并规则
+- [file-list-format.md](./file-list-format.md)：文件列表身份命名空间
+- [config-sync-backend-format.md](./config-sync-backend-format.md)：后端 `id` 与显示名
+- [drive-cache-format.md](./drive-cache-format.md)：网盘缓存条目字段
+- [ufs-nodes-remotestorage-format.md](./ufs-nodes-remotestorage-format.md)：节点 `uuid` / `web-uuid`

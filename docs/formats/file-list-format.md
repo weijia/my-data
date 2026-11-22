@@ -79,11 +79,11 @@
 `dirKey = sanitizeKey(basename) + '-' + fnv1a64Hex(rel.toLowerCase()).slice(0, 12) + '.json'`，
 哈希对 `TextEncoder` 的 UTF-8 字节计算（同步、Node/浏览器结果一致）。片内仍写完整 `dir`。
 
-## 每片 JSON 结构（v1）
+## 每片 JSON 结构（v2）
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "generator": "zip-browser",
   "source": "Richard",
   "volumeId": "A401-6B8F",
@@ -105,6 +105,7 @@
       "mtime": 1761800000000,
       "tags": ["旅行"],
       "archive": false,
+      "hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "copies": [
         { "id": "cp_8f3a", "kind": "url", "value": "https://.../IMG_001.jpg",
           "label": "图床", "note": "待上传", "addedAt": 1763110000000 }
@@ -117,7 +118,8 @@
       "sizeOnDisk": 1024,
       "mtime": 1761800000001,
       "tags": [],
-      "archive": true
+      "archive": true,
+      "crc32": "1a2b3c4d"
     }
   ]
 }
@@ -125,7 +127,7 @@
 
 | 字段 | 说明 |
 |---|---|
-| `version` | 固定 `1` |
+| `version` | 固定 `2`；读取侧只按 v2 处理，旧 v1 片需重新生成 |
 | `source` / `part.id` | 主机名（`os.hostname()`），路径里没有 host 层，来源信息必须进片内 |
 | `volumeId` / `letter` | 卷稳定身份与盘符 |
 | `dir` | 选中目录的 host-relative 路径，与 `file-tags` 的 key 同口径，可直接 join |
@@ -137,11 +139,13 @@
 | `files[].sizeOnDisk` | 占用空间；Windows 下 Node 不提供 `st_blocks`，按逻辑大小 `size` 替代 |
 | `files[].tags` | 从 `file-tags/<key>.json` 只读合并，不回写 |
 | `files[].mtime` | 毫秒 epoch |
+| `files[].hash` | 可选：普通文件的完整内容 SHA-256，固定 `sha256:<64 位小写十六进制>`。zip 文件本身也按普通文件计算；扫描超时或读取失败时省略该字段 |
+| `files[].crc32` | 可选：zip 内条目从 ZIP 中央目录读取的 CRC-32，8 位小写十六进制。只做快速预检，不能单独证明内容一致；加密条目可能没有 |
 | `files[].copies` | 可选：**预留的网络副本引用**，见下节；无引用时不写该字段 |
 | `copyRefs` | 片级统计 `{files, refs}`：本片有多少个文件带引用、共几条引用 |
 
 `files` 按 `path` 去重（同一文件被多个选中目录覆盖时只留一条）、按 `path` 字典序排序。
-只写元数据，**不读文件内容、不上传文件本体**。
+只写元数据，**不读文件内容、不上传文件本体**；`hash` 只在生成文件列表时按需流式计算，失败不会阻断列表。
 
 ## 网络副本引用（仅预留，不创建副本）
 
