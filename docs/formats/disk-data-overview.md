@@ -4,7 +4,7 @@
 
 > 结论先行：`volumeId` 已经是**文件语义层**（目录树 / 文件列表 / 标签 / 深挖标记 / 本机缓存）的统一主键，但还不是**全局主键**——home_cloud 的磁盘遥测使用另一套身份，尚未接入。
 >
-> 把各系统里的不同名字归并到同一真实设备的格式已定义：[device-identity-registry.md](./device-identity-registry.md)（`volumeId` > `device_uuid` > 后端 `id` 的规范 ID 选择、多 alias 映射、zen-fs-config 配置键存储）。**格式已定义，但生产者/消费者尚未实现**。
+> 把各系统里的不同名字归并到同一真实设备的格式已定义：[device-identity-registry.md](./device-identity-registry.md)（`volumeId` > `device_uuid` > 后端 `id` 的规范 ID 选择、多 alias 映射、zen-fs-config 配置键存储）。**已有 zip-browser 手工 SN→volumeId 的生产者/消费者实现**（见该文档第 9 节），自动归并与其它来源写入仍待实现。
 
 ---
 
@@ -76,7 +76,7 @@
 ## 4. 当前断点
 
 1. **遥测未接入 volumeId**：`host-disk-info` 的磁盘记录按 `serial` + `device_uuid` 索引，没有 `volumeId` 字段。SMART 健康度、温度、容量使用率仍是孤岛，无法靠 volumeId 挂到清单树上。
-2. **主机身份两套**：清单侧 `source = os.hostname()`，遥测侧主机 = `device_uuid`，两者之间缺少可消费的映射数据；同一主机名重名即混淆。归并格式已定义于 [device-identity-registry.md](./device-identity-registry.md)，但尚无实现写入。
+2. **主机身份两套**：清单侧 `source = os.hostname()`，遥测侧主机 = `device_uuid`，缺少自动映射；同一主机名重名即混淆。归并格式见 [device-identity-registry.md](./device-identity-registry.md)，已有手工写入路径（用户把 SN 映射到 volumeId 时一并记录 hostname / deviceUuid），但自动映射仍未实现。
 3. **回退链不稳定**：见第 2 节，回退到「卷序列号 / 主机::盘符」的条目不具备跨主机一致性。
 4. **配置键是另一套索引**：zen-fs-config 的 `/drive-cache`、`/file-copy-refs`、`/file-list-selection`、`/manifest-selection` 按配置键或路径索引，不走 volumeId（虽然 `/drive-cache` 的每条 entry 带 `volumeId` 字段）。
 
@@ -87,13 +87,29 @@
 要让「所有部分靠 volumeId 串成一体」，需要补齐两件事：
 
 1. **给遥测磁盘记录补 `volumeId` 字段**（**未实现，待办**）：home_cloud 采集时读取盘根 `.dir-struct-id`（或用 SMART `serial` 与清单侧对齐），写入 `ufs-nodes/{serial}.json` 与 `O:\app_data\disks\*.json`，使 SMART / 容量数据可按 volumeId join。
-2. **一张机器可读的身份映射表**（**格式已定义，实现待办**）：见 [device-identity-registry.md](./device-identity-registry.md)。它把 `volumeId` / `device_uuid` / 后端 `id` 作为规范 ID，把 hostname、serial、卷标、盘符、网盘名等登记为 alias，存于 zen-fs-config `/device-registry/identities`。第 3 节表格仍只是人工对照；注册表才是可消费的数据文件，但其写入方与自动归并策略尚未确定。
+2. **一张机器可读的身份映射表**（**格式已定义，手工路径已实现**）：见 [device-identity-registry.md](./device-identity-registry.md)。它把 `volumeId` / `device_uuid` / 后端 `id` 作为规范 ID，把 hostname、serial、卷标、盘符、网盘名等登记为 alias，存于 `/device-registry/identities`。zip-browser 已实现手工 `SN → volumeId` 的生产者（第 9 节），**但需用户逐条确认**；采集侧自动写入与自动归并策略仍未定论。第 3 节表格仍只是人工对照，注册表才是可消费的数据文件。
+
+---
+
+## 6. 消费侧归并链路（zip-browser，已实现）
+
+zip-browser 新增「主机磁盘」能力，把遥测与清单在**消费侧**归并，不改动任何生产端格式：
+
+1. **读 RS 遥测**：复用同步组已连的 RemoteStorage 后端凭据（href/token），直连账户根 `ufs-nodes/`，读取全部 JSON（home_cloud 心跳 / SMART / cpp-daemon `{uuid}_disks.json` / 节点控制对象），按 [host-disk-info-format.md](./host-disk-info-format.md) 第 1–3 节归一化为主机视图。（数据组 fs 挂载在 basePath，读不到账户根 `ufs-nodes/`，故走独立 RS 客户端。）
+2. **读清单卷**：从同一同步组数据组的 `struct/` 读 v2 清单，经 `collectVolumes()` 得到卷列表（`volumeId` + 盘符 + 来源主机）。
+3. **两级关联**：① **手工映射优先**——用户在「SN 映射」视图把磁盘 SN 显式绑定到 `volumeId`（写入 [device-identity-registry.md](./device-identity-registry.md) 注册表，见第 9 节），命中标注 `manual-sn`（`confidence: high`），有映射但遥测中无此 SN 标 `manual-sn-unverified`；② **主机名 + 盘符软关联**作为兜底（清单 `sources` ↔ 遥测 `hostname`，清单 `drive` ↔ `logical_disks[].DeviceID`），标注 `host+drive` / `host-only` / `unmatched`。未经人工确认时 SMART `serial` 仍**不自动用于 join**。
+4. **产出双视图**：卷视图（`volumes[]`，逐卷列遥测字段）与主机层级树（`hosts[] → disks[] → volumes[]`，外加 `orphans[]`），一并作为综合文档写回数据组 `/host-disks/host-disks.json`（v2：version/source/generatedAt/volumes/hosts/orphans/stats），随同步组分发出去。这样「主机 → 磁盘 → 卷 → 文件列表 / 标签 / 缓存」在同一 `volumeId` 上贯通。
+5. **候选 → 确认**：软关联先产出带 `serial` 的 alias 候选（`confidence: medium`），用户可点「采纳为 SN 映射」升级为手工映射（`confidence: high`），不自动归并。
+
+> `{uuid}_disks.json` 由 cpp-daemon **整份覆盖写**，节奏是"进程启动时一次 + 每 24 小时一次"（节流状态在内存，重启会立刻再报一次），关闭 `report.disk_info` 后不再更新。所以容量数字最长可能滞后约一天，合成结果里的 `generatedAt` 只代表**合成时间**，不能当作遥测采集时间使用；实时告警不要依赖这条链路。采集口径（GiB、物理盘不筛选、NVMe 真实 SN）见 [host-disk-info-format.md](./host-disk-info-format.md) 第 3.3 节。
+
+> 注意：手工映射是在**展示/查询层**用人工确认补上的强关联，并未消除第 4 节的根本断点——采集端仍未给遥测补 `volumeId`，主机身份仍需人工对齐；映射需用户逐条维护。
 
 ---
 
 ## 数据来源
 
-- [host-disk-info-format.md](./host-disk-info-format.md)（home_cloud 遥测：`UfsConfig`、`disk_info.py`、`save_disk_info_to_json.py`）
+- [host-disk-info-format.md](./host-disk-info-format.md)（home_cloud 遥测 + cpp-daemon `reporter.cpp` 的 `{uuid}_disks.json`）
 - [dir-struct-manifest-format.md](./dir-struct-manifest-format.md)（dir-struct-gen v2：`.dir-struct-id`、卷分片、合并规则）
 - [file-list-format.md](./file-list-format.md)（zip-browser 文件列表与身份命名空间）
 - [ufs-nodes-remotestorage-format.md](./ufs-nodes-remotestorage-format.md)（节点 uuid / `web-uuid`）

@@ -10,6 +10,19 @@
 | **单文件命名** | `{uuid}.json` |
 | **Scope** | `remoteStorage.scope('/ufs-nodes/')` |
 
+### 目录内的其它文件（磁盘遥测）
+
+`/ufs-nodes/` 不只存放节点对象。同一个目录下还有两类**磁盘遥测**文件，命名不以固定前缀区分，靠键名区分：
+
+| 文件 | 生产者 | 内容 | 格式定义 |
+|------|--------|------|----------|
+| `{device_uuid}.json` | vue-element-admin `nodes.vue` / home_cloud / cpp-daemon | 节点对象（本文档），含 `capabilities` / `inbox` / `mqtt` 等控制字段 | 本文档 |
+| `{device_uuid}_disks.json` | cpp-daemon `reporter.cpp`（启动时 + 每 24h） | 主机信息 + 物理/逻辑磁盘 + 分区映射，**含每个逻辑盘的 `SizeGB` / `FreeSpaceGB` / `UsedSpaceGB` / `UsagePercent`** | [host-disk-info-format.md](./host-disk-info-format.md) 第 3、3.3 节 |
+| `{disk_serial}.json` | home_cloud `scripts/disk_info.py` | 单块磁盘的 SMART 信息（`type:"disk"`，键名为磁盘序列号） | [host-disk-info-format.md](./host-disk-info-format.md) 第 2 节 |
+
+> 注意：`listAllClients()` 之类"遍历 `/ufs-nodes/` 下所有 `.json`"的逻辑会把后两类文件一并读进来，需要用字段区分——节点对象有 `uuid` + 无 `physical_disks`；磁盘明细有 `host_info` / `physical_disks`；SMART 记录有 `type: "disk"` 且 `uuid` 每次采集都会变。<br>
+> 磁盘容量数据的刷新频率是**启动时 + 每 24 小时**，不要当作实时指标使用。
+
 ## 节点数据对象 (Node Object)
 
 每个节点对应一个 JSON 文件，数据结构如下：

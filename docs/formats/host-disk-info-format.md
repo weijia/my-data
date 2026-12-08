@@ -9,6 +9,10 @@
 | `scripts/disk_info.py` | `get_disk_info()` / `save_to_json()` | 单块磁盘的 SMART 信息（含所属宿主信息） | RemoteStorage `ufs-nodes/{serial}.json` |
 | `scripts/save_disk_info_to_json.py` | `save_disk_info_to_json()` | 单主机的主机信息 + 物理/逻辑磁盘 + 分区映射（含多主机合并） | 本地 `O:\app_data\disks\*.json` |
 | `remote_storage/client.py` | `update_my_status()` | 主机/节点在线状态心跳 | RemoteStorage `ufs-nodes/{uuid}.json` |
+| `tray-app/cpp-daemon` `reporter.cpp` | `collectHostDisks()` / `uploadDisk()` | 主机 + 物理/逻辑磁盘 + 分区映射（**第 3 节格式的第二个生产者**，进程启动时一次 + 每 24 小时一次，见 [3.3](#33-cpp-daemon-生产细节reportercpp)） | RemoteStorage `ufs-nodes/{device_uuid}_disks.json` |
+| `tray-app/cpp-daemon` `iot_report.cpp` | `buildPayload()` | 同一数据的 MQTT 遥测副本（属性外壳，身份字段脱敏） | MQTT `{PK}/{DEV}/property/post` |
+
+> **第 3 节数据有两个生产者**：home_cloud 的 `save_disk_info_to_json.py`（写本地 `O:\app_data\disks\`）与 cpp-daemon 的 `reporter.cpp`（写 RS `ufs-nodes/{uuid}_disks.json`），两者产出结构一致（host_info / physical_disks / logical_disks / disk_partition_mappings）。cpp-daemon 版的差异：`host_info.device_name` 与 `hostname` 取系统值（未脱敏写入 RS 版本；MQTT 副本才做 `maskId` 脱敏），`physical_disks[].SerialNumber` 优先用 `IOCTL_STORAGE_QUERY_PROPERTY` / NVMe Identify 取真实 SN（避免 WMI 在 NVMe 上给合成 UUID）。消费方需兼容同一主机既有本地快照、又有 RS 明细。
 
 > 与 [ufs-nodes-remotestorage-format.md](./ufs-nodes-remotestorage-format.md) 的关系：那份文档描述的是 `vue-element-admin` 的 `nodes.vue` 页面写入的**节点控制对象**（含 `capabilities` / `inbox` / `mqtt` 等控制字段，键名为节点 `uuid`）；本文档描述的是 **home_cloud 采集的主机/磁盘遥测数据**（主机状态键名为设备 `uuid`、磁盘文件键名为磁盘 `serial`）。两者可共存于 `ufs-nodes/` 目录，字段互不冲突。
 
@@ -249,6 +253,60 @@
 
 合并规则：以 `host_info.device_uuid` 为主键，已存在则整体更新，否则追加；`last_updated` 写入整体最后更新时间。
 
+### 3.3 cpp-daemon 生产细节（reporter.cpp）
+
+cpp-daemon 是第 3 节格式的第二个生产者，写入 RemoteStorage 的那一份。字段集合与 3.1 完全一致（`host_info` / `collection_time` / `last_updated` / `physical_disks` / `logical_disks` / `disk_partition_mappings`），但以下行为与 home_cloud 不同，消费方需要注意。
+
+**存储位置与写入方式**
+
+| 项目 | 说明 |
+|------|------|
+| 目标路径 | `{remotestorage.server}/ufs-nodes/{uuid}_disks.json`，`uuid` 取 daemon 自身 identity（配置里的 `uuid`） |
+| 路径拼接 | **硬编码** `"/ufs-nodes/" + uuid + "_disks.json"`，不走 `remotestorage.path_template`（节点主文件 `{uuid}.json` 才走模板）。改模板不会改变磁盘文件名 |
+| 写入语义 | 整份 PUT 覆盖，**不做读取-合并**。与节点主文件 `{uuid}.json` 的"读-合并-写回"不同，因此不要在该文件里手工追加字段，下一次上报会丢 |
+| 认证/代理 | 复用 `remotestorage.token`（Bearer）与 `remotestorage.proxy`（留空则读系统代理环境变量） |
+
+**触发节奏**
+
+| 场景 | 行为 |
+|------|------|
+| 进程启动 | 上报心跳成功后立即尝试一次 |
+| 运行期间 | 每 24 小时最多一次，挂在心跳循环里（`maybeUploadDisk()`，`steady_clock` 计满 24h） |
+| 节流语义 | 距**上次成功**不足 24h 直接跳过；失败不计时，下个心跳周期会重试 |
+| 重启影响 | 节流状态只在内存里，进程重启后计时清零 → 重启后会立刻再上报一次，所以一天内可能出现多次更新 |
+
+> 即"启动时一次 + 每 24h 一次"，不是固定时刻的定时任务。
+
+**开关与失败处理**
+
+| 项目 | 说明 |
+|------|------|
+| 配置开关 | `plugins.reporter.report.disk_info`（布尔，默认 `true`）。关闭后完全不采集、不上报，远端已有文件保持不动 |
+| 失败影响 | 采集或上传失败只写本地日志（`cpp-daemon.log` 的 `[reporter] 磁盘明细上报失败`），**不影响节点心跳**，也不会写入空内容清空远端旧文件 |
+| 可观测性 | `GET /api/status` 返回 `disk: { last_upload, physical_count, logical_count, error }`，`last_upload` 为本地时间 ISO（微秒） |
+| 平台限制 | 仅 Windows 采集；非 Windows 直接返回"磁盘明细采集仅支持 Windows"并跳过 |
+
+**采集口径（与 home_cloud 的关键差异）**
+
+| 项目 | cpp-daemon 行为 |
+|------|-----------------|
+| 物理盘范围 | `Win32_DiskDrive` **全量**，不筛选接口类型 → 插着的 USB 移动硬盘、虚拟盘也会出现在 `physical_disks[]` |
+| 逻辑盘范围 | `Win32_LogicalDisk WHERE DriveType=3`，仅本地固定盘；U 盘、网络盘、光驱不采集 |
+| 物理盘序列号 | 先取 WMI `SerialNumber`，再用 `DeviceIoControl`（`IOCTL_STORAGE_QUERY_PROPERTY` / NVMe Identify）尝试替换为真实 SN，避免 NVMe 上 WMI 给出合成 UUID。最终值可能与 home_cloud 的 pySMART 结果不同 |
+| `SizeGB` 单位 | 字节 ÷ 1024³ 后四舍五入 2 位，**实为 GiB**（字段名沿用 `GB`，与 home_cloud 一致） |
+| `UsedSpaceGB` | = `SizeGB - FreeSpaceGB`（先减后取整，与两项各自取整相加可能有 0.01 误差） |
+| `UsagePercent` | `used / size × 100`，四舍五入 2 位；`size` 为 0 时记 `0`（不省略） |
+| 空值 | 卷标为空时 `VolumeName` 为 `""`，不是 `null` |
+| `host_info.device_name` | 取 daemon 配置里的 `name`（不是系统主机名），`hostname` 才是 `GetComputerNameA` 结果 |
+| `host_info.platform` | 固定字符串 `"Windows"` |
+| `host_info.machine` | `GetNativeSystemInfo` 映射为 `AMD64` / `ARM64` / `x86` / `Unknown` |
+| `host_info.platform_version` | `Win32_OperatingSystem.Version`（如 `10.0.22631`），**不是** home_cloud 的 `platform.version()` 拼装串 |
+| `host_info.serial_number` | `Win32_BIOS.SerialNumber` 去掉首尾空白 |
+| 时间字段 | `collection_time` / `last_updated` 为**本地时间** `YYYY-MM-DDTHH:MM:SS.ffffff`，无时区偏移；同一份文件里两个字段取值相同 |
+| 脱敏 | RS 版本**不脱敏**（`device_name` / `hostname` / `serial_number` 原样写入）；只有 iot_report 的 MQTT 副本才做 `maskId` |
+
+> 由此带来的两个使用约定：同一主机的本地快照（`O:\app_data\disks\`）与 RS 明细可能字段值不一致（序列号来源、platform_version 构成不同），归一化时应以键名而非取值来源为准；`_disks.json` 的容量数字最长可能滞后 24 小时，实时性要求高的场景不要拿它做告警。
+
 ---
 
 ## 4. 存储位置汇总
@@ -257,6 +315,7 @@
 |------|----------|-------------|
 | 主机状态心跳 | RemoteStorage | `ufs-nodes/{device_uuid}.json` |
 | 磁盘 SMART | RemoteStorage | `ufs-nodes/{disk_serial}.json` |
+| 主机+磁盘明细（cpp-daemon，启动时 + 每 24h） | RemoteStorage | `ufs-nodes/{device_uuid}_disks.json` |
 | 主机+磁盘明细快照 | 本地磁盘 | `O:\app_data\disks\disk_info_{device_name}_{YYYYMMDD_HHMMSS}.json` |
 | 主机最新明细 | 本地磁盘 | `O:\app_data\disks\disk_info_{device_name}_latest.json` |
 | 多主机合并 | 本地磁盘 | `O:\app_data\disks\all_hosts_disk_info.json` |

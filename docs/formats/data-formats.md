@@ -63,7 +63,7 @@ my-data/
 | `holdings/holdings.default.{timestamp}.json` | 持仓历史 | [holdings-format.md](./holdings-format.md) |
 | `config/window_config.json` | 窗口配置 | [config-formats.md](./config-formats.md#1-窗口配置) |
 | `config/webdav_config.json` | WebDAV 连接配置 | [config-formats.md](./config-formats.md#2-webdav-连接配置) |
-| `ufs-nodes/{uuid}.json`（主机状态）/ `O:\app_data\disks\*` | 主机与磁盘信息（home_cloud 采集） | [host-disk-info-format.md](./host-disk-info-format.md) |
+| `ufs-nodes/{uuid}.json`（主机状态）/ `ufs-nodes/{uuid}_disks.json`（cpp-daemon 磁盘明细，启动时 + 每 24h）/ `O:\app_data\disks\*` | 主机与磁盘信息（home_cloud + cpp-daemon 两个生产者） | [host-disk-info-format.md](./host-disk-info-format.md) |
 | —（跨格式总览，非单一文件） | 磁盘/目录/文件四套体系、volumeId 身份映射、当前断点 | [disk-data-overview.md](./disk-data-overview.md) |
 | `/device-registry/identities`（zen-fs-config 配置键） | 设备身份注册表：多系统异名归并到规范设备 ID（待实现） | [device-identity-registry.md](./device-identity-registry.md) |
 | `app_data/chat-exports/{YYYY-MM}/`（含 `images/`、`videos/`、`chat_{YYYY-MM}.html`；根目录另有 `download_state.json` / `media_index.json` 下载器台账） | 聊天记录离线存档（home_cloud download_chat_media） | [chat-record-format.md](./chat-record-format.md) |
