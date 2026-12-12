@@ -225,9 +225,69 @@ FluentOS 文件管理器（[`js/apps/files.js`](https://github.com/weijia/Fluent
 > 适用：当同一块物理盘可能被多台主机挂载（或同一块盘想按来源/用途分成多份清单）时启用。v1 单文件整树格式仍被读取侧兼容（见下方「读取侧拼装」）。
 
 ### 磁盘稳定身份 `.dir-struct-id`
-- 生成器的 `serve.js` 在列盘时，对每块盘的根目录确保存在一个标记文件 `<盘根>/.dir-struct-id`，内容为 UUID v4。
-- 首次见到盘时生成并写入；之后所有系统读到的都是同一串字节 → **跨 OS / 跨协议（含云盘）一致**，从根本上避免「同一块盘在不同主机被当成不同盘」导致的重复。
-- 该标记文件被 `listDir` 过滤，不会进入目录树 / 清单；只读盘或写入失败时回退为 `null`（此时该盘按 `主机::盘符` 命名，不跨主机去重）。
+- 生成器的 `serve.js` 在列盘时读取标记文件作为卷身份；**没有标记时不自动补写**，补写条件见下方「什么时候写：三查 + 显式确认」。
+- 首次写入后，所有系统读到的都是同一串字节 → **跨 OS / 跨协议（含云盘）一致**，从根本上避免「同一块盘在不同主机被当成不同盘」导致的重复。
+- 该标记文件被 `listDir` 过滤，不会进入目录树 / 清单（过滤按文件名，任何层级都跳过）；只读盘或写入失败时回退为 `null`（此时该盘按 `主机::盘符` 命名，不跨主机去重）。
+
+#### 标记位置：盘根不可写时降级到 `codes` / `archive`
+有些卷写不了盘根（只读挂载、根权限不足、根被系统占用、部分云盘协议不支持根级新建文件），此时允许把同一个标记文件放到**已存在的** `codes` 或 `archive` 子目录里。查找顺序固定，**命中第一个即用**：
+
+| 顺序 | 路径 | 说明 |
+|------|------|------|
+| 1 | `<盘根>/.dir-struct-id` | 首选。正常情况全盘只有这一份 |
+| 2 | `<盘根>/codes/.dir-struct-id` | 盘根写不进、且 `codes` 目录已存在时使用 |
+| 3 | `<盘根>/archive/.dir-struct-id` | 同上，`archive` 已存在时使用 |
+
+- **只在这些目录已经存在时查/写，不代为创建目录**：不允许为了放标记在用户盘上造 `codes`/`archive`。
+- **写入侧**：只有显式动作才写——生成器的设置/生成动作，或 zip-browser 的「身份标记」抽屉。读取路径（`GET /api/hostinfo`、`/api/drives`、file-list 采集）一律只读，绝不顺手补写。写入顺序与查找顺序一致：根能写就写根，写不进去（`EPERM`/`EACCES`/`EROFS`）才降级写 `codes`，再退 `archive`；三个都写不进去就不写，按既有回退走卷序列号。
+- **多处同时存在且内容不同时**：以顺序靠前的为准，并把实际命中位置（`marker:root` / `marker:codes` / `marker:archive`）随卷身份一起返回，页面显示「身份来源」。不静默择一，也不自动「修复」另一份——写错值比读错值更难发现。
+- 目录名按小写匹配：Windows 不区分大小写，`Codes`/`Archive` 也能命中；POSIX 区分大小写，实际目录若叫 `Codes` 需在候选表里补一条。
+- **已知限制**：`codes`/`archive` 是业务目录名，会被用户重命名或删除，标记随之消失，该盘退回卷序列号（或 `主机::盘符`）。需要长期稳定的盘，应把标记搬回盘根；接受降级的盘在 UI 上标注「身份来自子目录标记，删除该目录会导致跨主机去重失效」。
+
+#### 什么时候写：三查 + 显式确认
+「这盘是不是新盘」在记录层面判不出来：一块装满文件但从没被本工具集扫过的盘，和一块刚格式化的空盘，记录里长得一模一样。所以不按「新盘 / 旧盘」分类，改为写入前查三项**代价**，三项全空才允许写，且仍要用户点一下确认。
+
+| # | 查什么 | 查哪里 | 命中意味着什么 | 处理 |
+|---|--------|--------|----------------|------|
+| 1 | 当前身份下还挂着数据吗 | `file-tags/<serial>/`、`struct/<serial>.<time>.json` 分片、`copies` 里 `vol:<serial>` 的 bundleId、`device-registry` 该卷的映射 | 写入后 `volumeId` 从卷序列号变 UUID，这些 key 全部失配 | 不写 |
+| 2 | 有指向这块盘的孤儿 UUID 吗 | `file-tags/`、`struct/`、`copies/` 里出现的 UUID，反查 `hostinfo.volumes` + 设备登记，没有任何卷对应 | 这盘以前有标记、现在读不到（子目录被删、盘根变只读） | 不写；把旧 UUID 提示出来 |
+| 3 | 盘上有别的机器的痕迹吗 | `<盘根>/.mtime` 侧车、`.meta/tombstones`、其它 `.dir-struct-*` | 这盘在另一台机器上处理过，那边的 UUID 可能还存在 | 不写 |
+
+- 三项全空 → 允许写，但写入入口要把这三项结果摆给用户，再点确认。残余不确定性（第 3 条漏检的痕迹）由人兜，不由程序猜。
+- 第 2 条命中时若用户手上有旧 UUID，允许**按原值回写**：写回已知旧值，不生成新值，因此不会给同一块盘造出第二个身份。
+- 自动补写一律不做——包括读接口、扫描任务、批量采集。写入只发生在生成器与设置页的显式动作里。
+
+#### 怎么让用户选：preflight 契约
+三查只负责收集事实，判不判断交给人。zip-browser 把它落成两个接口（`server/volume-marker-api.js`）：
+
+`GET /api/volume-marker/preflight?letter=E[&occupied=1][&deep=0]` 只读，返回
+
+| 字段 | 内容 |
+|------|------|
+| `letter` / `root` | 盘符与卷根，盘符只接受单字母，不接受任意路径 |
+| `current` | `{id, via, path}`：现在用的身份与来源（`marker:root\|marker:codes\|marker:archive\|serial`） |
+| `positions` | 可写位置列表，`codes`/`archive` 只在目录已存在时出现 |
+| `candidates[]` | 深扫到的标记：`{id, path, depth, where, standard}`；`occupied=1` 时每项多带 `occupied[]`（本机其它盘正在用同一 ID） |
+| `blockers[]` | 为什么某处不可写：「盘上不存在 codes / archive 子目录：只能写盘根（不代建目录）」「目录数超上限，深层可能没扫到」 |
+
+页面每行只摆四个事实：**位置**、**归属**（本盘当前身份 / 被某盘占用 / 本机没有别的盘在用）、**名下记录**（标签条数 / 清单分片数 / 副本账条数）、**操作**。按钮三态：
+
+- 本盘当前身份 → 显示「已经在用，无需写入」；
+- 本机无人使用 → 「用这个 ID」，点击后仍需一次确认；
+- 已被别的盘占用 → 红字标冲突，按钮变「强制使用（会造成身份冲突）」，文案说明具体冲突对象。
+
+另外两颗：**「新建身份标记（写盘根）」**（当前身份名下已有记录时要点两次确认）与**「沿用当前身份」**（永远可用，且是默认动作）。
+
+`POST /api/volume-marker` 是唯一写入口，body `{letter, action: create|restore|delete, value?, confirm: true, note?}`：
+
+- 缺 `confirm:true` 直接 409 `confirm-required`，不允许一次请求就落盘；
+- `create` 生成 uuid v4；`restore` 必须带 `value`，按已知旧值回写（不生成新值，所以不会给同一块盘造第二个身份）；
+- 写入前重算占用：`value` 已被本机另一块盘解析到时 409 `identity-conflict`，不做「先写再说」；
+- 每次写入/删除都追加一行 `LOCALAPPDATA/zip-browser/volume-marker-log.jsonl`：`{at, host, letter, root, action, value, before, path, via, ok, attempts, note}`——写错能追，能撤（`action:'delete'`）。
+
+**写完必须读回校验。** rclone / FUSE 这类网络盘上，`write` 常常只是在本地写缓存里成功、立刻返回，真正的上传在后台失败，文件根本没到远端；只看 `write()` 的返回值会把「没写进去」报成成功（实测：`R:` 是 rclone 挂的 WebDAV，盘根写入返回成功，紧接着读到 `ENOENT`）。所以写入后要读回比对内容，不一致就记 `ESILENT` 并降级下一个候选位置；删除同理，`unlink` 成功但文件仍可读到也算失败。读回允许几次重试（约 3 次 × 120ms），避免把「刚写完还没可见」误判成失败。
+
+「名下记录」不进 preflight：它要读数据同步组的 `file-tags/<volumeId>`、`struct/<volumeId>.<epoch>.json`、`copies/*`（`bundleId` 以 `vol:<volumeId>/` 开头的那条），是几百条记录的枚举，会把握手级的本机 stat 拖成秒级。所以抽屉打开后由前端并行补一格（`web/volume-marker-usage.js`），三类各自 try：读不到的那类把原因写进单元格（「读副本账失败：…」），不返回 0 冒充「名下没有记录」。
 
 ### 清单拆分成「主机索引 + 卷文件（可分多份）」
 `app_data/folders/struct/` 下不再是单一整树文件，而是（清单统一放在基目录的 `struct/` 子目录，与深挖标记所在的 `folder-deepen/` 分开）：
@@ -252,6 +312,8 @@ FluentOS 文件管理器（[`js/apps/files.js`](https://github.com/weijia/Fluent
 - 含 `root` → legacy v1 整树清单，原样透传（向后兼容）。
 
 驱动层节点携带 `volumeId`，供深挖标记命名空间与「同盘多主机」识别。
+
+> zip-browser 的读取侧（`web/volume-tree.js` `mergeStructTrees` / `structVolumeIndex`）按本节规则合并后，在「UFS 虚拟网盘 → 结构清单」（`/ufs/struct`）里按卷展示整棵树，与「磁盘管理 → 只读结构」（`/tree/<volumeId>/…`）共用同一份合并结果；`/ufs` 里的归档 bundle 是另一类不可变快照，两者不互相转换，详见 `zip-browser/web/UFS_PUBLIC_PUBLISH.md` §3.0b。
 
 ### 分片合并规则（同一卷合成一棵树）
 把同一 `volumeId` 的全部分片（含旧版单文件）合并成一棵树时，按以下规则执行，**结果幂等且确定**：

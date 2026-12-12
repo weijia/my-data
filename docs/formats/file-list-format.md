@@ -228,8 +228,10 @@ host-relative 路径索引、大小写不敏感；生成片时才按 `path` 只�
 
 - 所有本机 API 沿用 `X-Local-Token` + `normalizeLocalPath` / `isPathAllowed`；
   递归下钻带深度上限、超时与符号链接环检测，只从「用户显式勾选且已浏览过的根」下钻。
-- 只 `stat` 元数据，不读文件内容；不写盘根、不创建 `.dir-struct-id`。
-- 卷身份只读：优先读已有 `.dir-struct-id`，回退卷序列号，再回退 `主机::盘符`。
+- 只 `stat` 元数据，不读文件内容；不写盘根、不创建 `.dir-struct-id`，也不创建 `codes` / `archive` 之类用于放标记的目录。
+- 卷身份只读：依次查 `<盘根>/.dir-struct-id` → `<盘根>/codes/.dir-struct-id` → `<盘根>/archive/.dir-struct-id`
+  （后两处只在目录已存在时查），命中第一个即用并记下来源（`marker:root|codes|archive`）；
+  都没有则回退卷序列号，再回退 `主机::盘符`。详见 `dir-struct-manifest-format.md`「磁盘稳定身份」。
 - 网络副本是**纯字符串**：不读文件内容、不上传、不 `fetch`、不校验链接；面板打开链接仅用
   `target="_blank" rel="noopener noreferrer"`，且只对 `http(s)://` 渲染可点击 `<a>`。
   引用会写进用户配置的网络数据组，UI 需提示一次「内容会离开本机」。
