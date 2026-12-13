@@ -31,7 +31,8 @@ my-data/
 │   ├── ufs-nodes-remotestorage-format.md # 节点控制对象（vue-element-admin nodes.vue，含 capabilities/inbox/mqtt）
 │   ├── bookkeeping-format.md          # onenav 记账应用格式索引
 │   ├── chat-record-format.md         # 聊天记录保存格式（home_cloud download_chat_media）
-│   └── account-profile-cache-format.md # 跨平台账号公开属性缓存（性别/地区）格式
+│   ├── account-profile-cache-format.md # 跨平台账号公开属性缓存（性别/地区）格式
+│   └── data-group-inventory.md        # 数据同步组（数据组）全类别盘点、追加/覆盖、分片策略
 ├── app_data/                          # 应用数据（推荐）
 │   └── {项目名}/                      # 每个应用一个子目录
 ├── stocks/                            # 股票基础数据
@@ -82,6 +83,10 @@ my-data/
 | [vue-element-admin](https://github.com/weijia/vue-element-admin)（nodes.vue） | 节点控制对象（`capabilities` / `inbox` / `mqtt`），与遥测共存 `ufs-nodes/` | [ufs-nodes-remotestorage-format.md](./ufs-nodes-remotestorage-format.md) |
 | [zen-fs-config-admin](https://github.com/weijia/zen-fs-config-admin)（配置同步组 / 配置仓） | 配置同步组后端配置字符串（`type:id:key=value,…` 一行文本化的 BackendDescriptor）；**同步组仓内数据结构**（`.meta/` / `.config/` 布局、组描述符 / 后端描述符 / 数据组引导描述符 / 墓碑 / 版本 / 冲突 JSON、规范化序列化）；`/device-registry/identities` 设备身份注册表（待实现） | [config-sync-backend-format.md](./config-sync-backend-format.md#8-同步组仓内数据结构) · [device-identity-registry.md](./device-identity-registry.md) |
 | [mqtthub](https://github.com/weijia/mqtthub) / [mqtt-crypto-client](https://github.com/weijia/mqtt-crypto-client) | MQTT 连接配置字符串（`key=value&…` 一行文本化，可粘贴/进 URL；密码字段 `password` 对应库内 `secret`，与 CryptoJS AES 互通） | [mqtt-config-string-format.md](./mqtt-config-string-format.md) |
+
+## 数据同步组（zen-fs-config 数据组）
+
+zip-browser / onenav / dir-struct-gen 共用的数据组，其根目录各类别的写入方式（只追加 vs 整表覆盖）、不该上云的类别（凭据 / 本机状态 / 派生物）、以及按年还是按月分片的判据，见 [data-group-inventory.md](./data-group-inventory.md)。分片路径与读取口径的规范来源仍是 zip-browser 仓库内的 `web/UFS_PUBLIC_PUBLISH.md` §0.5。
 
 ## WebDAV 同步
 

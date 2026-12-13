@@ -23,7 +23,7 @@
 <base>/
   struct/          主机索引 + 卷分片      ← 不改动
   folder-deepen/   深挖标记                ← 不改动
-  file-tags/       用户标签                ← 只读，用于给列表补 tags
+  file-tags/       用户标签                ← 只读；可能是旧整表 `<key>.json`，也可能是 `<key>/<年>[/<月>]/*.json` 事件片
   file-list/       ★ 本格式
 ```
 
@@ -45,7 +45,7 @@
     <dirKey>.json                   ← 路径超限时的哈希回退片
 ```
 
-- `<volumeId>` 与 `file-tags/<key>.json`、`folder-deepen/<key>.json` **同一命名空间**：
+- `<volumeId>` 与 `file-tags/<key>`、`folder-deepen/<key>.json` **同一命名空间**：
   驱动层 `volumeId`（有 `.dir-struct-id` 时即 UUID，否则卷序列号），取不到时回退 `主机::盘符`。
   该段必须过 `sanitizeKey`（`[^A-Za-z0-9._-]` → `_`），因为回退值含 `::` 与 `:`。
 - **不加 `<host>` 层**：`volumeId` 的语义就是「同一块物理盘跨主机一致」（格式文档 v2 §磁盘稳定身份），
@@ -137,7 +137,7 @@
 | `truncated` | 单目录超过 `maxFiles`（默认 20000）时截断并置 `true` |
 | `files[].path` | host-relative；zip 内文件用 `zip:<zip 路径>#<包内路径>` 伪路径 + `archive:true` |
 | `files[].sizeOnDisk` | 占用空间；Windows 下 Node 不提供 `st_blocks`，按逻辑大小 `size` 替代 |
-| `files[].tags` | 从 `file-tags/<key>.json` 只读合并，不回写 |
+| `files[].tags` | 从 `file-tags/<key>` 只读合并（旧整表作基线 + 事件片重放），不回写 |
 | `files[].mtime` | 毫秒 epoch |
 | `files[].hash` | 可选：普通文件的完整内容 SHA-256，固定 `sha256:<64 位小写十六进制>`。zip 文件本身也按普通文件计算；扫描超时或读取失败时省略该字段 |
 | `files[].crc32` | 可选：zip 内条目从 ZIP 中央目录读取的 CRC-32，8 位小写十六进制。只做快速预检，不能单独证明内容一致；加密条目可能没有 |
@@ -220,7 +220,7 @@ host-relative 路径索引、大小写不敏感；生成片时才按 `path` 只�
 2. 按片内 `dir` 过滤（不从路径反推），忽略 `removed:true` 的空片；
 3. 合并时按 `files[].path` 去重，按 `path` 排序；
 4. `incomplete` / `truncated` 任一片为真时，合并结果同样标记；
-5. `tags` 从 `file-tags/` 覆盖式读取，不使用片内 `tags` 作为事实源；
+5. `tags` 从 `file-tags/<key>` 读取（旧整表作基线 + 年/月目录事件片按片名升序重放），不使用片内 `tags` 作为事实源；
 6. `copies` 同理只是派生视图：事实源是配置仓 `/file-copy-refs`，**不得当作可下载内容或已存在的副本**；
    读取侧若要展示，只做文本/链接呈现，不发起可达性探测。
 
