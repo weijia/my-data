@@ -387,6 +387,16 @@ WMI 的 SN 还有别的坑：老盘常见全 0（`00000000000000000000`）当「
 - 不要把 SN 字符串相等当认盘依据——要经过「一块盘多条 alias」的别名表归一（`device-registry` 的 `aliases`、`disk-serial-override.json` 的人工映射），主机同理走 `aliasUuids`；
 - 盘的身份键优先用 `physical_disks[].DeviceID`（`\\.\PHYSICALDRIVE n`），SN 只作展示与兼容：SN 在各写端写法不一致，按 SN 判重会出现「一块在线 + 一块离线」的幽灵盘。
 
+**实际落地的认领口径（zip-browser 已实现，2026-12 起）。** 读端先只按 `{uuid}_disks.json` / `{uuid}.json` 建主机，把全部 `{serial}.json` 收成一个「未认领 SMART 池」，然后按身份注册表的别名逐条认领：
+
+1. SMART 的厂商 SN 命中某块的 `diskAliasIndex` 别名 → 就地补到那块盘（固件、容量、接口、温度、健康），不新建盘、不新建主机；
+2. SMART 的 `host_uuid` 命中某主机的 `hostAliasIndex` 别名 → 挂到那台机下；SMART 里没有的盘就按它自己的 SN 建盘；
+3. 两者都不认识 → 用 `host_name` 建一台标 `smartOnly` 的临时主机，等别名补齐后自然收拢。
+
+验收标准是「池子空」：未认领的 SMART 以 `smartLeftovers` 计数暴露，没登记的别名会显式报警，而不是静默变成幽灵主机。这套识别规则要求**两套 uuid 空间与两套 SN 写法都在注册表里互登记**，登记位置见 [device-identity-registry.md](./device-identity-registry.md) §4.5。
+
+> 已知现状：本机（RICHARD/surface）与 `vivi-old-desktop` 的 uuid 别名、本机 NVMe 的 SN 双写法已登记；`vivi-old-desktop` 四块盘的 SN 与 WMI 路径在 `laptop-91pr81q2-f7c5b9f3.json` 分片里存在交叉错位（`WD-WCAZAK926835` 挂着 Generic External USB 的型号名与卷，`080305BB2200WBCVZR5C` 挂着 WD20 的路径），与 `device-registry.json` 旧单文件快照的正确配对不一致，尚未修正。
+
 ---
 
 ## 4. 存储位置汇总

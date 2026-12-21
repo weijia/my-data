@@ -21,7 +21,7 @@
 | `{device_uuid}.json` | vue-element-admin `nodes.vue` / home_cloud `update_my_status()` / cpp-daemon | 节点对象（本文档），含 `capabilities` / `inbox` / `mqtt` 等控制字段 | 本文档 |
 | `{device_uuid}_disks.json` | cpp-daemon `reporter.cpp`（启动时 + 每 24h）／zip-browser「上报遥测」 | 主机信息 + 物理/逻辑磁盘 + 分区映射，**含每个逻辑盘的 `SizeGB` / `FreeSpaceGB` / `UsedSpaceGB` / `UsagePercent`** | [host-disk-info-format.md](./host-disk-info-format.md) §3、§3.3–§3.6 |
 | `{disk_serial}.json` | home_cloud `scripts/disk_info.py` | 单块磁盘的 SMART 信息（`type:"disk"`，键名为磁盘序列号） | [host-disk-info-format.md](./host-disk-info-format.md) §2 |
-| `{device_uuid}_mounts.json` | **规划中**（zip-browser）：本机当前挂载快照——盘符、`volumeId`、卷标、文件系统、容量/剩余、所在物理盘的 SN 与 `DeviceID` | 尚未实现，先占位说明归属：磁盘明细归 daemon，挂载快照归 zip-browser，两者不写同一个文件 | 待定 |
+| `{device_uuid}_mounts.json` | **已取消**（原计划 zip-browser）：本机当前挂载快照 | 不再单独成文件：盘符→`volumeId` 的挂载关系已由数据组的身份注册表承载（`volume` 实体的 `driveLetter` + `hostname` 别名），见 [device-identity-registry.md](./device-identity-registry.md) §4.6 | 不适用 |
 
 分类判据（按顺序看，命中即止）：
 
@@ -34,6 +34,8 @@
 > 磁盘明细的刷新频率是**启动时 + 每 24 小时**（cpp-daemon 侧），不要当作实时指标使用。
 >
 > **两个 uuid 不是一回事**：`{device_uuid}.json` / `{device_uuid}_disks.json` 的 `device_uuid` 与 `{disk_serial}.json` 的 `host_uuid` 来自不同写端，同一台机器的这两个值通常**不相等**；同一块盘的 SN 在两套写端里也常是两种写法（WMI 在 NVMe 上给 EUI64，不是厂商串）。按 uuid 相等或 SN 字符串相等去关联，会得到「一块盘算成两条、两台机并成一台」的结果，详见 [host-disk-info-format.md](./host-disk-info-format.md) §3.6。
+>
+> **读端认领口径（已实现）**：zip-browser 不再用 `host_uuid` 造主机、也不再要求 SN 字符串相等，而是把两组 `{disk_serial}.json` 先收成一个「未认领 SMART 池」，再按身份注册表的别名去认：注册表里 `host_uuid` 是某主机的别名 → 挂到那台机；SMART 的厂商 SN 是某磁盘的别名 → 补到那块盘；两者都不认识才用 `host_name` 建一台标 `smartOnly` 的临时主机。池子清空是验收标准——未登记的 SMART 会以 `smartLeftovers` 计数暴露出来，而不是静默变成幽灵主机。
 
 ## 节点数据对象 (Node Object)
 
@@ -234,7 +236,7 @@ Windows 节点通常用**统一的 `power` 能力**暴露电源管理，以 `mod
 同一条原则也适用于 `{uuid}_disks.json`，而且更强一条：**整份写入不等于「只写自己认识的字段」**。
 
 - 这一类文件有多个写端（daemon、zip-browser，将来还可能加）。写端必须先 GET 上一份 → 合并 → PUT，且把**自己不产出、但上一份里存在的顶层字段与 `host_info` 字段原样保留**，只让本次采到的同名键覆盖。因为一次「只写我认识的四个数组」的覆盖，等于把别的写端加的东西（例如挂载快照、SMART 汇总）静默删掉。
-- 反之，「不同数据塞进同一个文件」也是错的：磁盘明细（`{uuid}_disks.json`）与挂载快照（`{uuid}_mounts.json`）分文件，各自只有一个写端，才不用靠约定去防覆盖。
+- 反之，「不同数据塞进同一个文件」也是错的：磁盘明细（`{uuid}_disks.json`）与已取消的挂载快照（`{uuid}_mounts.json`）本来也要分文件，各自只有一个写端，才不用靠约定去防覆盖。挂载关系最终没有进这个目录，而是进了数据组的身份注册表（见 [device-identity-registry.md](./device-identity-registry.md) §4.6），所以这条约束现在只剩 `{uuid}_disks.json` 一个适用对象。
 - `device_uuid` 不一致的两份 `{uuid}_disks.json` 绝不合并——合并会把别人的盘搬到这台机下面。
 
 ## MQTT 远程命令通道 (mqtt)

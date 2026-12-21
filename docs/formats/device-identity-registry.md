@@ -38,14 +38,17 @@
 
 ## 3. 存储位置（已确认原则）
 
-**存于 zen-fs-config 配置键**，与 `/drive-cache` 同一模式，随配置同步组在各设备间分发。
+**存于数据组的 `folders/device-registry/` 目录，按主机分片**，随数据组同步到各设备。
 
-- 专用 appId：`device-registry`
-- 配置键：`/identities`
-- 实际配置路径：`/device-registry/identities`（zen-fs-config 的 `setConfig(path)` 写入 `/${appId}${path}`）
-- 顶层结构：`{ v: 1, updatedAt: <ISO8601>, devices: [ … ] }`
+- 目录：`<数据组>/folders/device-registry/`
+- 分片文件名：`<hostname>-<machineId 前 8 位>.json`，例如 `richard-194bafb1.json`
+- 单分片结构：`{ v: 1, updatedAt: <ISO8601>, devices: [ … ] }`，与 4.1 完全一致
+- **读取**：目录下所有分片合并成一张表；同一 `id` 出现在多片时按 `aliases` / `links` 并集合并
+- **写入**：只写自己那一片，不重写别人的分片（分片里 `hostname` 别名不属于自己的实体会被判为他机所有而丢弃）
 
-> 注意：`device-registry` 这个 appId 与 `/identities` 键是本次格式定义提出的约定，**当前尚未在 zen-fs-config 侧注册或写入**，属于待办，不是已有事实。
+按主机分片的原因很直接：身份信息此前是写在同一张表里的，多台机同时上报必然互相覆盖，于是「登记过的盘过一阵就没了」。分片把写入面切成互不相交的几块，是这个问题的直接解，不是排版偏好。
+
+> 早期设计曾计划放进 zen-fs-config 的 `device-registry` appId + `/identities` 键。该方案**未落地**，已由上述分片方案取代。旧单文件 `<数据组>/folders/device-registry.json` 只作迁移来源，不再写入。
 
 ---
 
@@ -135,6 +138,31 @@
 
 ---
 
+### 4.5 同一设备的不同 ID 空间（最容易踩的坑）
+
+同一台机、同一块盘在不同采集链路里有**不同的稳定 ID**，注册表把它们收成「一个实体的多个 alias」，读端只认注册表、不再自己按字段硬比：
+
+| 实体 | ID 空间 A | ID 空间 B | 典型症状（未登记时） |
+|------|-----------|-----------|---------------------|
+| `host` | `device_uuid`（`{uuid}_disks.json` / `{uuid}.json` 的文件名，daemon 与 zip-browser 用） | SMART 报告里的 `host_uuid`（`{serial}.json` 字段，home_cloud 用） | 同一台机被读成两台：一台有明细无 SMART，另一台只有 SMART、连盘都挂不上 |
+| `disk` | Windows/WMI `serial`（NVMe 常见 EUI64 形式，如 `3333_4A31_…_0001.`） | smartctl 的厂商 SN（如 `S33JNY1J589326`） | 同一块盘两条记录，一条有 SMART、一条有分区容量 |
+
+规则：
+
+- 两套 ID **必须互登记成同一实体的 alias**，`source` 分别记 `zip-browser` 与 `home_cloud`。
+- 读端遇到没登记的 SMART，**不得**用 `host_uuid` 直接当主机 id 建实体（会造出幽灵主机），应按 6 节「不自动归并」处理：用 `host_name` 建一台标 `smartOnly` 的临时主机，等别名补齐后自然收拢。
+- 磁盘维度的认领顺序：`serial` 精确匹配 → 磁盘 alias（`diskAliasIndex`）→ 仍不认识才独立成盘。
+
+### 4.6 本机当前挂载（盘符 → volumeId）
+
+`volume` 实体的 `driveLetter` + `hostname` 两个 alias 合起来就表达了「这台机现在哪个盘符挂着哪个卷」：给定 hostname，取带该 hostname 别名的卷，读它的 `driveLetter` 别名。
+
+- 写入时机：zip-browser 每次成功写入磁盘视图或上报遥测后调用 `upsertMounts`，自动登记本机盘符。
+- 位置性字段（`driveLetter`、`hostnames`）以最后一次观察为准，身份型字段（`serial`、`volumeId`）只补不改。
+- 因此**不再需要单独的 `{uuid}_mounts.json`**：本机挂载已经落在身份注册表里，原计划的 mounts 文件取消。
+
+---
+
 ## 5. 查询语义
 
 1. **正向（名字 → 设备）**：给定 `value`（必要时带 `kind` / `source` 缩小范围），在所有 `aliases` 中查找，返回唯一 `devices[].id` 与实体。
@@ -162,7 +190,7 @@
 | config-sync-backend | 后端 `id`、`name` / `label` | 网盘规范 ID 与显示名 alias |
 | drive-cache | `volumeId`、`backend`、`label` | 网络卷 / 网盘的 cacheDir / cacheLabel alias |
 
-注册表是**只读旁路**：现有格式不需要新增字段即可接入，只需把各自已有的名字登记为 alias。
+注册表是**旁路**：现有格式不需要新增字段即可接入，只需把各自已有的名字登记为 alias。它不改变任何采集格式的 join 键，但**不是只读的**——写端（当前是 zip-browser）会往里补别名，读端（zip-browser 的磁盘页、tier 面板）以它为准做归并。
 
 ---
 
@@ -170,11 +198,10 @@
 
 以下事项**本次未形成结论**，不得视为已定义需求：
 
-1. **由谁维护写入**：注册表由哪个组件（dir-struct-gen / 采集器 / zip-browser / 独立工具）在何时写入、是否需要人工确认，尚未确定。
-2. **自动归并策略**：新发现一个 alias 时，是自动挂到已有设备、还是进入待确认队列，尚未确定；自动归并的置信规则（例如 serial 相同即视为同一卷）也未确定。
-3. **`device-registry` appId 的注册**：需在 zen-fs-config 侧实际注册该 appId 与 `/identities` 键，当前尚未实现。
-4. **冲突裁决流程**：第 6 节只规定「不自动归并」，具体如何裁决、由谁裁决未定义。
-5. **遥测补 `volumeId`**：[disk-data-overview.md](./disk-data-overview.md) 第 5 节提到的采集侧改造仍是待办；在补齐之前，遥测只能通过 serial / deviceUuid alias 与注册表关联。
+1. **写入端的接入面**：zip-browser 已落地（`web/device-store.js`，按 3 节分片写入，写入磁盘视图 / 上报遥测后自动登记本机挂载）。cpp-daemon（`reporter.dll`）与 dir-struct-gen 尚未接入，仍只认自己那套 ID。
+2. **冲突处置流程**：第 6 节只规定「不自动归并」，具体如何裁决、由谁裁决未定义；当前实现遇到冲突是保留先到者、不抛错。
+3. **分片的 machineId 取值**：文件名里的 `<machineId 前 8 位>` 用哪台机的哪个 ID 生成（与 `device_uuid` 的关系）尚未统一规定。
+4. **遥测补 `volumeId`**：[disk-data-overview.md](./disk-data-overview.md) 第 5 节提到的采集侧改造仍是待办；在补齐之前，遥测只能通过 serial / deviceUuid alias 与注册表关联。
 
 ---
 
