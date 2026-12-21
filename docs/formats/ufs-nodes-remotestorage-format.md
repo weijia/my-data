@@ -2,26 +2,38 @@
 
 本文档描述 [vue-element-admin](https://github.com/weijia/vue-element-admin) 项目中 `nodes.vue` 页面通过 RemoteStorage 保存的节点数据结构。
 
+> 同一个 `/ufs-nodes/` 目录里还有别的写端留下的文件（磁盘遥测、磁盘 SMART、规划中的挂载快照）。它们与节点对象**互不覆盖**，读端要按文件分类，见下一节。
+
 ## 存储路径
 
 | 项目 | 说明 |
 |------|------|
 | **存储目录** | `/ufs-nodes/` |
-| **单文件命名** | `{uuid}.json` |
+| **单文件命名** | `{uuid}.json`（本文档主体，节点对象）；同目录还有另外三类文件，见下 |
 | **Scope** | `remoteStorage.scope('/ufs-nodes/')` |
 
-### 目录内的其它文件（磁盘遥测）
+## 目录里同时存在的四类文件
 
-`/ufs-nodes/` 不只存放节点对象。同一个目录下还有两类**磁盘遥测**文件，命名不以固定前缀区分，靠键名区分：
+`/ufs-nodes/` 是多写端共用的目录：节点控制、磁盘遥测、磁盘 SMART 各自成文件，**互不覆盖**。读端不能假设「一个 uuid 一个文件」，要按内容形态分类。
 
 | 文件 | 生产者 | 内容 | 格式定义 |
 |------|--------|------|----------|
-| `{device_uuid}.json` | vue-element-admin `nodes.vue` / home_cloud / cpp-daemon | 节点对象（本文档），含 `capabilities` / `inbox` / `mqtt` 等控制字段 | 本文档 |
-| `{device_uuid}_disks.json` | cpp-daemon `reporter.cpp`（启动时 + 每 24h） | 主机信息 + 物理/逻辑磁盘 + 分区映射，**含每个逻辑盘的 `SizeGB` / `FreeSpaceGB` / `UsedSpaceGB` / `UsagePercent`** | [host-disk-info-format.md](./host-disk-info-format.md) 第 3、3.3 节 |
-| `{disk_serial}.json` | home_cloud `scripts/disk_info.py` | 单块磁盘的 SMART 信息（`type:"disk"`，键名为磁盘序列号） | [host-disk-info-format.md](./host-disk-info-format.md) 第 2 节 |
+| `{device_uuid}.json` | vue-element-admin `nodes.vue` / home_cloud `update_my_status()` / cpp-daemon | 节点对象（本文档），含 `capabilities` / `inbox` / `mqtt` 等控制字段 | 本文档 |
+| `{device_uuid}_disks.json` | cpp-daemon `reporter.cpp`（启动时 + 每 24h）／zip-browser「上报遥测」 | 主机信息 + 物理/逻辑磁盘 + 分区映射，**含每个逻辑盘的 `SizeGB` / `FreeSpaceGB` / `UsedSpaceGB` / `UsagePercent`** | [host-disk-info-format.md](./host-disk-info-format.md) §3、§3.3–§3.6 |
+| `{disk_serial}.json` | home_cloud `scripts/disk_info.py` | 单块磁盘的 SMART 信息（`type:"disk"`，键名为磁盘序列号） | [host-disk-info-format.md](./host-disk-info-format.md) §2 |
+| `{device_uuid}_mounts.json` | **规划中**（zip-browser）：本机当前挂载快照——盘符、`volumeId`、卷标、文件系统、容量/剩余、所在物理盘的 SN 与 `DeviceID` | 尚未实现，先占位说明归属：磁盘明细归 daemon，挂载快照归 zip-browser，两者不写同一个文件 | 待定 |
 
-> 注意：`listAllClients()` 之类"遍历 `/ufs-nodes/` 下所有 `.json`"的逻辑会把后两类文件一并读进来，需要用字段区分——节点对象有 `uuid` + 无 `physical_disks`；磁盘明细有 `host_info` / `physical_disks`；SMART 记录有 `type: "disk"` 且 `uuid` 每次采集都会变。<br>
-> 磁盘容量数据的刷新频率是**启动时 + 每 24 小时**，不要当作实时指标使用。
+分类判据（按顺序看，命中即止）：
+
+1. 有 `host_info` / `physical_disks` → 主机+磁盘明细（`{device_uuid}_disks.json`）；
+2. 有 `type: "disk"` 且有 `serial` / `attributes` → 单盘 SMART（`{disk_serial}.json`）；
+3. 有 `uuid` + `last_access`（可能还带 `capabilities` / `inbox` / `mqtt`）→ 节点对象（`{device_uuid}.json`）。
+
+> 注意：`listAllClients()` 之类「遍历 `/ufs-nodes/` 下所有 `.json`」的逻辑会把后几类文件一并读进来，必须用字段区分；SMART 记录里的 `uuid` 每次采集都会变，不能当主机身份用。
+>
+> 磁盘明细的刷新频率是**启动时 + 每 24 小时**（cpp-daemon 侧），不要当作实时指标使用。
+>
+> **两个 uuid 不是一回事**：`{device_uuid}.json` / `{device_uuid}_disks.json` 的 `device_uuid` 与 `{disk_serial}.json` 的 `host_uuid` 来自不同写端，同一台机器的这两个值通常**不相等**；同一块盘的 SN 在两套写端里也常是两种写法（WMI 在 NVMe 上给 EUI64，不是厂商串）。按 uuid 相等或 SN 字符串相等去关联，会得到「一块盘算成两条、两台机并成一台」的结果，详见 [host-disk-info-format.md](./host-disk-info-format.md) §3.6。
 
 ## 节点数据对象 (Node Object)
 
@@ -218,6 +230,12 @@ Windows 节点通常用**统一的 `power` 能力**暴露电源管理，以 `mod
 - **被控端更新自身**：更新 `last_access`/`status` 及执行回执时，必须保留 `inbox`、`capabilities` 中由控制端写入的内容。
 - **幂等去重**：以 `cmd_id` 去重，重复写入同一 `cmd_id` 应被忽略。
 - **冲突处理**：若出现并发写冲突（last-writer-wins），以 `updated_at` / `cmd_id` 较晚者为准；业务层可对关键命令加重试。
+
+同一条原则也适用于 `{uuid}_disks.json`，而且更强一条：**整份写入不等于「只写自己认识的字段」**。
+
+- 这一类文件有多个写端（daemon、zip-browser，将来还可能加）。写端必须先 GET 上一份 → 合并 → PUT，且把**自己不产出、但上一份里存在的顶层字段与 `host_info` 字段原样保留**，只让本次采到的同名键覆盖。因为一次「只写我认识的四个数组」的覆盖，等于把别的写端加的东西（例如挂载快照、SMART 汇总）静默删掉。
+- 反之，「不同数据塞进同一个文件」也是错的：磁盘明细（`{uuid}_disks.json`）与挂载快照（`{uuid}_mounts.json`）分文件，各自只有一个写端，才不用靠约定去防覆盖。
+- `device_uuid` 不一致的两份 `{uuid}_disks.json` 绝不合并——合并会把别人的盘搬到这台机下面。
 
 ## MQTT 远程命令通道 (mqtt)
 

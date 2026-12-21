@@ -2,17 +2,22 @@
 
 本文档定义由 `home_cloud` 项目生成（采集）的**主机（节点）与磁盘信息**的数据格式。这些信息由 home_cloud 中的脚本采集，并通过 RemoteStorage（`ufs-nodes/`）或本地磁盘（如 `O:\app_data\disks`）存储，供其它应用（如 vue-element-admin 的节点页面、监控看板）读取展示。
 
+§3 的「主机+磁盘明细」还有一个写端：`cpp-daemon` 的 reporter，以及 `zip-browser` 的「上报遥测」（`server/hostinfo.js` → `buildTelemetryPayload()`）。它写的是**同一形状**的文档，落在 RemoteStorage `ufs-nodes/{device_uuid}_disks.json`；三者在采集口径、离线标记、容量精度上的差异见 §3.3–§3.6，接这一份数据的读端必须按那几节处理。
+
 ## 数据来源
 
 | 脚本 / 模块 | 函数 | 生成内容 | 存储位置 |
 |---|---|---|---|
 | `scripts/disk_info.py` | `get_disk_info()` / `save_to_json()` | 单块磁盘的 SMART 信息（含所属宿主信息） | RemoteStorage `ufs-nodes/{serial}.json` |
-| `scripts/save_disk_info_to_json.py` | `save_disk_info_to_json()` | 单主机的主机信息 + 物理/逻辑磁盘 + 分区映射（含多主机合并） | 本地 `O:\app_data\disks\*.json` |
+| `scripts/save_disk_info_to_json.py` | `save_disk_info_to_json()` | 单主机的主机信息 + 物理/逻辑磁盘 + 分区映射（含多主机合并） | 本地 `O:\app_data\disks\*.json`（同一形状的另一份由下一行写进 RS） |
+| `cpp-daemon` reporter ／ `zip-browser`（`server/hostinfo.js` `buildTelemetryPayload()`） | `uploadDisk()` ／ 前端「上报遥测」 | 同形状的主机 + 物理/逻辑磁盘 + 分区映射 | RemoteStorage `ufs-nodes/{device_uuid}_disks.json`（整份写） |
 | `remote_storage/client.py` | `update_my_status()` | 主机/节点在线状态心跳 | RemoteStorage `ufs-nodes/{uuid}.json` |
 | `tray-app/cpp-daemon` `reporter.cpp` | `collectHostDisks()` / `uploadDisk()` | 主机 + 物理/逻辑磁盘 + 分区映射（**第 3 节格式的第二个生产者**，进程启动时一次 + 每 24 小时一次，见 [3.3](#33-cpp-daemon-生产细节reportercpp)） | RemoteStorage `ufs-nodes/{device_uuid}_disks.json` |
 | `tray-app/cpp-daemon` `iot_report.cpp` | `buildPayload()` | 同一数据的 MQTT 遥测副本（属性外壳，身份字段脱敏） | MQTT `{PK}/{DEV}/property/post` |
 
 > **第 3 节数据有两个生产者**：home_cloud 的 `save_disk_info_to_json.py`（写本地 `O:\app_data\disks\`）与 cpp-daemon 的 `reporter.cpp`（写 RS `ufs-nodes/{uuid}_disks.json`），两者产出结构一致（host_info / physical_disks / logical_disks / disk_partition_mappings）。cpp-daemon 版的差异：`host_info.device_name` 与 `hostname` 取系统值（未脱敏写入 RS 版本；MQTT 副本才做 `maskId` 脱敏），`physical_disks[].SerialNumber` 优先用 `IOCTL_STORAGE_QUERY_PROPERTY` / NVMe Identify 取真实 SN（避免 WMI 在 NVMe 上给合成 UUID）。消费方需兼容同一主机既有本地快照、又有 RS 明细。
+
+> `ufs-nodes/` 在 RemoteStorage 账户根，**不属于同步组数据组**（`basePath`），写它不会产生 `struct/`、`file-tags/`、`host-disks/` 的同步 diff。
 
 > 与 [ufs-nodes-remotestorage-format.md](./ufs-nodes-remotestorage-format.md) 的关系：那份文档描述的是 `vue-element-admin` 的 `nodes.vue` 页面写入的**节点控制对象**（含 `capabilities` / `inbox` / `mqtt` 等控制字段，键名为节点 `uuid`）；本文档描述的是 **home_cloud 采集的主机/磁盘遥测数据**（主机状态键名为设备 `uuid`、磁盘文件键名为磁盘 `serial`）。两者可共存于 `ufs-nodes/` 目录，字段互不冲突。
 
@@ -124,6 +129,8 @@
 - `disk_info_{device_name}_latest.json`：当前主机最新数据
 - `all_hosts_disk_info.json`：所有主机合并数据
 
+同一形状还会被写进 RemoteStorage：`ufs-nodes/{device_uuid}_disks.json`，**一台主机一份、整份 PUT 覆盖**。写端有两个（`cpp-daemon` reporter、`zip-browser` 的「上报遥测」），文件名用 `host_info.device_uuid`，所以设备的 uuid 一旦变了就会多出一台主机，而不是更新原来那条。两个写端**互不感知**、写的是同一个路径：`zip-browser` 会先读回上一份再合并（保留别人的字段与离线条目），`cpp-daemon` 直接覆盖（见 §3.3）。读端以 `host_info.device_uuid` 为主键。
+
 ### 3.1 单主机明细
 
 ```json
@@ -216,7 +223,10 @@
 | `FreeSpaceGB` | `number` | 空闲空间（GB） |
 | `UsedSpaceGB` | `number` | 已用空间（GB） |
 | `UsagePercent` | `number` | 使用率（%，四舍五入 2 位） |
-| `DriveType` | `number` | 驱动器类型（`3` = 本地磁盘） |
+| `DriveType` | `number` | 驱动器类型（`2` = 可移动盘 / `3` = 本地固定盘），采集同时包含 2 和 3，口径见本节末 |
+| `Online` | `boolean` | 本次采集是否看见这条记录；`false` 表示「历史上存在、这次没采到」，见 §3.4 |
+| `LastSeenAt` | `string` | 最后一次真实采到它的时间（ISO 8601） |
+| `OfflineSince` | `string` | 从什么时候开始看不见（重新出现时清掉） |
 
 #### disk_partition_mappings[] 字段
 
@@ -229,7 +239,11 @@
 | `LogicalDisk` | `string` | 对应逻辑盘符 |
 | `VolumeName` | `string` | 卷标 |
 
-> 仅 `DriveType == 3`（本地磁盘）的逻辑盘会被采集。
+> 逻辑卷采 `DriveType` 为 **2（可移动盘）和 3（本地固定盘）** 的：分层归档盘常常是 USB 盒里的 2.5/3.5 吋盘，Windows 会把整块 USB 盘的卷报成 `2`，只认 `3` 会让这些盘一条卷都采不到（`SizeGB`、分区映射全缺），而它们恰恰是要被算进归档层的那些盘。网络盘（`4`）与光驱（`5`）的体积与占用没有意义，仍然排除。
+>
+> **写端现状不齐**：`zip-browser` 的 `DISK_QUERY` 已按 2+3 采（`logical_disks[].DriveType` 照实写采到的值）；`cpp-daemon` reporter 仍是 `WHERE DriveType=3`（见 §3.3），由它写出的 `_disks.json` 里 USB 盒盘的卷仍然是缺的，要改得重编 `reporter`。
+>
+> `physical_disks` 不做任何过滤：外接盘也要上报，这是本格式存在的意义之一。
 
 ### 3.2 多主机合并文件
 
@@ -306,6 +320,72 @@ cpp-daemon 是第 3 节格式的第二个生产者，写入 RemoteStorage 的那
 | 脱敏 | RS 版本**不脱敏**（`device_name` / `hostname` / `serial_number` 原样写入）；只有 iot_report 的 MQTT 副本才做 `maskId` |
 
 > 由此带来的两个使用约定：同一主机的本地快照（`O:\app_data\disks\`）与 RS 明细可能字段值不一致（序列号来源、platform_version 构成不同），归一化时应以键名而非取值来源为准；`_disks.json` 的容量数字最长可能滞后 24 小时，实时性要求高的场景不要拿它做告警。
+### 3.4 离线保留（`Online` / `LastSeenAt` / `OfflineSince`）
+
+`ufs-nodes/{uuid}_disks.json` 是**整份覆盖**写的（见 §3.3「写入语义」）。某块盘当时不在线（外置盘没插、盘转不起来、分区没挂上、盘符没分配），采集结果里就没有它，整份覆盖之后这块盘的历史连同容量一起消失——页面上看起来像「这块盘从来没存在过」，这比显示「离线」糟得多。
+
+所以 `physical_disks[]` / `logical_disks[]` / `disk_partition_mappings[]` 三个数组的每条记录带同一套标记：
+
+| 字段 | 语义 |
+| --- | --- |
+| `Online` | `true` 本次采集看见了；`false` 历史记录，这次没出现 |
+| `LastSeenAt` | 最后一次真实采到它的时间（ISO 8601） |
+| `OfflineSince` | 从什么时候开始看不见（重新出现时清掉） |
+
+写入规则（**现状**：`zip-browser` 已在 `web/telemetry-offline.js` `mergeTelemetryKeepingOffline()` 实现；`cpp-daemon` reporter 仍是整份 PUT、不读不合并，需要按同一套规则补）：
+
+- 本次采到的条目一律 `Online: true` + `LastSeenAt = 本次采样时间`，并清掉 `OfflineSince`；
+- 上一份有、本次没有的条目**原样保留**并标 `Online: false`，`LastSeenAt` 沿用上一份的采集时间；
+- 映射跟卷同生共死：卷被保留，`disk_partition_mappings` 里对应那条也要保留，否则读端拼不出它挂在哪块盘；
+- `host_info.device_uuid` 不一致的两份文档**绝不合并**（会把别人的盘搬过来），此时只写本次的；
+- 自己不产出、但上一份里存在的**顶层字段与 `host_info` 字段一律原样保留**（同一路径还有别的写端，见 §3.4 的实测教训），只让本次采到的值覆盖同名键。
+
+读端口径：
+
+- 老文档没有 `Online` 字段 → 按在线处理（向后兼容）；
+- 卷/分区处于离线状态时，容量保留「最后一次读到」的值，但**不能当当前可用空间用**，也不计入合计；
+- ≥1 PiB 的虚拟占位卷（FUSE / rclone 常见）不进文档，对应映射一并丢掉，否则会污染总容量统计。
+
+> 实测教训（2026-12-21）：同一台机的同一份 `_disks.json` 被两个写端轮流整份覆盖，先进的那一份（3 盘 7 卷、带 `Online`）被后进的（1 盘 1 卷、无 `Online` 字段）完全取代。文件里**没有** `Online` 字段基本可以判定这份是「不做读-合并」的写端产出的。
+
+### 3.5 容量口径：盘级 vs 卷级
+
+| 粒度 | 字段 | 说明 |
+| --- | --- | --- |
+| 盘级 | `physical_disks[].SizeGB` | 整块盘的容量（GB 数值，实为 GiB） |
+| 盘级 | SMART `ufs-nodes/{serial}.json` 的 `capacity` | 整块盘的容量，**字符串**且是厂商标称（`"2.00 TB"` / `"256 GB"`） |
+| 卷级 | `logical_disks[].SizeGB` / `FreeSpaceGB` / `UsedSpaceGB` / `UsagePercent` | 唯一能回答「这个卷多大 / 还剩多少」的地方 |
+
+两条结论：
+
+- **卷容量只能来自 `logical_disks`**。SMART 文件没有分区信息，补不出某个卷多大；`disk_partition_mappings` 也只有盘符与分区号，没有尺寸。所以「卷容量未知」的唯一可能原因是这份 `_disks.json` 里压根没有那条卷（采不到或被覆盖），换页面看也没用。
+- 盘级数字不要混着用：同一块 NVMe 在 SMART 里是 `"256 GB"`（标称），在 `physical_disks[].SizeGB` 里是 `238.47`（GiB 换算后的实际值）。比较时要先统一到字节。
+
+### 3.6 已知坑：几个写端的主机 id 与磁盘 SN 不是同一套
+
+这一节是接这类数据时最容易踩的地方，全部是实测结论，不是推测。
+
+**「同一台机」有多个 uuid。** `{uuid}_disks.json` 的 `host_info.device_uuid` 是**写端自己**的 uuid（`cpp-daemon` 首次运行随机生成、`zip-browser` 存在本机 `local-identity.json`），而 `{serial}.json` 的 `host_uuid` 是 home_cloud 的 `UfsConfig.get_device_uuid()`。同一台机器这两个值**不相等**。实测同一台 Surface：
+
+| 来源 | 主机标识 |
+| --- | --- |
+| `{uuid}_disks.json`（daemon） | `device_uuid = ca83d565-…`，`hostname = RICHARD`，`device_name = surface` |
+| `{serial}.json`（home_cloud） | `host_uuid = b9532d8a-…`，`host_name = surface pro5` |
+
+**「同一块盘」也有多套 SN。** 同一块 `SAMSUNG KUS030202M-B000`（NVMe，实际 238.47 GiB）：
+
+| 来源 | 序列号写法 |
+| --- | --- |
+| `physical_disks[].SerialNumber`（WMI） | `3333_4A31_4A58_9326_0025_3859_0000_0001.`（NVMe EUI64） |
+| `{serial}.json` 的文件名与 `serial` 字段 | `S33JNY1J589326`（厂商 SN） |
+
+WMI 的 SN 还有别的坑：老盘常见全 0（`00000000000000000000`）当「读不到」，NVMe 上则是 EUI64 而不是厂商串，同一块盘在两套写端可以有三个写法。
+
+**因此读端必须：**
+
+- 不要用 `host_uuid`（SMART）去和 `device_uuid`（明细）做相等判断——那样 SMART 文件会各自变成一台没有心跳、没有明细的「无名主机」，而真正的机器那侧永远没有 SMART（健康、温度、固件全空）；
+- 不要把 SN 字符串相等当认盘依据——要经过「一块盘多条 alias」的别名表归一（`device-registry` 的 `aliases`、`disk-serial-override.json` 的人工映射），主机同理走 `aliasUuids`；
+- 盘的身份键优先用 `physical_disks[].DeviceID`（`\\.\PHYSICALDRIVE n`），SN 只作展示与兼容：SN 在各写端写法不一致，按 SN 判重会出现「一块在线 + 一块离线」的幽灵盘。
 
 ---
 
@@ -316,6 +396,7 @@ cpp-daemon 是第 3 节格式的第二个生产者，写入 RemoteStorage 的那
 | 主机状态心跳 | RemoteStorage | `ufs-nodes/{device_uuid}.json` |
 | 磁盘 SMART | RemoteStorage | `ufs-nodes/{disk_serial}.json` |
 | 主机+磁盘明细（cpp-daemon，启动时 + 每 24h） | RemoteStorage | `ufs-nodes/{device_uuid}_disks.json` |
+| 主机+磁盘明细（zip-browser 手动「上报遥测」） | RemoteStorage | `ufs-nodes/{device_uuid}_disks.json`（与上一行同一个文件，互不感知） |
 | 主机+磁盘明细快照 | 本地磁盘 | `O:\app_data\disks\disk_info_{device_name}_{YYYYMMDD_HHMMSS}.json` |
 | 主机最新明细 | 本地磁盘 | `O:\app_data\disks\disk_info_{device_name}_latest.json` |
 | 多主机合并 | 本地磁盘 | `O:\app_data\disks\all_hosts_disk_info.json` |
@@ -326,5 +407,6 @@ cpp-daemon 是第 3 节格式的第二个生产者，写入 RemoteStorage 的那
 
 - **主机状态心跳**：`home_cloud/remote_storage/client.py` → `update_my_status()`
 - **磁盘 SMART**：`home_cloud/scripts/disk_info.py` → `get_disk_info()` / `save_to_json()`
-- **主机+磁盘明细**：`home_cloud/scripts/save_disk_info_to_json.py` → `save_disk_info_to_json()` / `merge_host_data()`
-- **设备标识**：`home_cloud/config_utils/ufs_configs.py` → `UfsConfig.get_device_uuid()` / `get_device_name()`
+- **主机+磁盘明细**（本地）：`home_cloud/scripts/save_disk_info_to_json.py` → `save_disk_info_to_json()` / `merge_host_data()`
+- **主机+磁盘明细**（RS `ufs-nodes/{uuid}_disks.json`）：`cpp-daemon` reporter → `uploadDisk()`；`zip-browser` → `server/hostinfo.js` `buildTelemetryPayload()` + 前端「主机磁盘管理 → 本机遥测 → 上报遥测」
+- **设备标识**：`home_cloud/config_utils/ufs_configs.py` → `UfsConfig.get_device_uuid()` / `get_device_name()`（注意它与 daemon 的 `device_uuid` 不是同一个 id，见 §3.6）
