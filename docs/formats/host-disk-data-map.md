@@ -50,6 +50,7 @@
 | `C:\codes\apps\plugins\reporter.dll` | 采集与上报实现（2026-12-14 构建起含离线保留） | 写端二进制 |
 | `zip-browser\server\data\disk-serial-override.json` | `{"0":"210744807870","1":"WD-WCAZAK926835","2":"080305BB2200WBCVZR5C"}`：盘序号 → 真实 SN（WMI 给全 0 时用 smartctl 补） | 只在本机生效的 SN 补丁，**按 SN 分片的前提依赖它** |
 | 浏览器 `localStorage: zip-browser:hd-doc-cache`；内存 `ufs-nodes-reader` 缓存 | 上次读到的整份文档 | 缓存（文件 120s、目录 5min） |
+| `onenav\src\components\apps\filebrowser\{telemetry,telemetryOverlay,diskTree}.ts` | 另一个读端：直读同一批 `ufs-nodes/*.json`，IndexedDB 只做首屏占位、无 TTL，连上组即覆盖 | 读端（口径同 zip-browser，`freeKnown` 见 `diskTree.ts`）；`%s` 是历史遗留未跟踪文件 |
 | `zip-browser\.tmp-diag\8694cae7-…_disks.json` | 09:23 那次的 1 盘版本 | 诊断时留的手工副本，非权威 |
 
 ### D. 历史快照 `O:\app_data\disks\`

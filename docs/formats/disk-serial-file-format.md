@@ -66,6 +66,7 @@
 
 1. **写端的映射 key 依赖 `Partition`**：`reporter.cpp` 的 `mapKeyOf()` 要求 `PhysicalDisk` + `Partition` + `LogicalDisk` 三者都非空才给 key，空的会在下一次合并里被丢掉（`markList()` 跳过空 key）。所以缺 `Partition` 的映射能“今天有效”，但 daemon 下次重启上传后可能被清掉——这也是把挂靠关系冗余写进卷记录的原因。要长期成立，`mapKeyOf` 应退化成 `PhysicalDisk + LogicalDisk`（盘符在单机内唯一，`Partition` 反而会随枚举顺序变），需要改 C++ 并重发插件。
 2. **读端的「剩余」不能把缺失折成 0**：`host-disks-page.js` 原先 `Number(undefined)||0` 会把没测到的 `FreeSpaceGB` 渲染成「剩 0 B」，`usagePercent` 为 `null` 又被 `Number(null)===0` 算成「剩 100%」。已改成显式 `freeKnown`（见该文件 `hasNumber()`），容量照旧显示、剩余写「剩余未知」。
+3. **同一个坑两个读端各有一份**（2026-12-23 复查）：OneNav 文件浏览器的 `diskTree.ts:freePercentOf()` 里 `size>0 && free<=0 → return 0`，缺 `freeSpaceGB` 的离线卷会显示「剩 0%」（读起来就是满了），与它自己的注释「绝不拿 0 冒充满了」相反。已同样加 `freeKnown` 判据并透传到 `DiskSegment` / `VolumeNode` / `DiskNode`（盘级只要有一段只剩容量就落 `unknown`），渲染层本来就按 `percent === null` 写「占比未知」。onenav commit `82af5c9b`。以后再加读端，先对照这两处口径：**容量缺失 → 「容量未知」；容量在、剩余缺失 → 只写容量，百分比 null**。用云端真实数据核对的结果：`C:` 475.23GB / free 73.97 → 16% `low`；`D` 195.31、`E` 1179.42、`I` 488.28、`F`/`G` 39.06、`H` 33.67 全部 `percent: null` + `offline: true`。
 
 ---
 
