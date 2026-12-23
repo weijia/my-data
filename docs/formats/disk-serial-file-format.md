@@ -1,6 +1,8 @@
 # 按磁盘序列号的文件格式（`ufs-nodes/{serial}.json`）：SMART + 卷水位
 
-> **现状 + 扩展提案。** 现状：这个文件已存在（home_cloud `disk_info.py` 写的盘级 SMART，5 份，2026-06 后停更）。提案：**不新建目录**，在这个文件里追加卷级水位与在线状态，让它同时承担「盘级健康」和「按盘分片的容量」两件事。扩展字段尚未实现；落地前不改生产力代码。
+> **现状。** 这个文件已存在（home_cloud `disk_info.py` 写的盘级 SMART，5 份，2026-06 后停更）。方案是**不新建目录**，在这个文件里追加卷级水位与在线状态，让它同时承担「盘级健康」和「按盘分片的容量」两件事。
+>
+> **扩展字段已于 2026-12-23 首次落地 2 份**（`WD-WCAZAK926835.json` 合并、`080305BB2200WBCVZR5C.json` 新建），是按 09:58 实测快照手工补写的，见第 2.1 节。写端（cpp-daemon / `disk_info.py`）尚未接这套字段，读端也还没读它。
 >
 > 落点全景（谁存在哪儿）见唯一入口 [host-disk-data-map.md](./host-disk-data-map.md)。
 
@@ -46,6 +48,18 @@
 3. `host_uuid` 属 home_cloud 的 uuid 空间，与明细的 `device_uuid` **不同源**，不能按 uuid 挂靠；
 4. 文件内时间字段互相矛盾：`last_access` ≈ 2025-06、`timestamp`/`last_updated` ≈ 2026-05、`createdat`/`updatedat` = 2026-06-08 —— 是一次性转储，**不能拿来判断「这块盘上次在线是什么时候」**；能用的只有文件系统的 Last-Modified。
 
+### 2.1 2026-12-23 首次落地（手工补写）
+
+触发原因：本地 cpp-daemon 在 09:23 / 10:16 / 10:21 / 10:25 四次整份覆盖 `{uuid}_disks.json`，把两块不在线的 USB 盘抹掉了（只剩 1 盘 1 卷）。云端无目录列举（PROPFIND 404）、无版本历史、本机无 payload 副本，所以按 09:58 的实测快照重建，并顺带把扩展块落到分片文件上。
+
+| 文件 | 动作 | 结果 |
+|------|------|------|
+| `WD-WCAZAK926835.json` | 读-合并-写（原有 SMART 字段一个不动） | 2138 → 3207 字节；`attributes[]` 仍 17 条、`temperature:35`、`health:"PASS"`、`capacity:"2.00 TB"`；追加 `statsV:1` / `serialSource:"smartctl"` / `sizeGB:1863.02` / `online:false` / `volumes[D:,E:,I:]` |
+| `080305BB2200WBCVZR5C.json` | 新建（这块盘原来没有 SMART 文件） | 1163 字节；`type:"disk"` / `statsV:1` / `online:false` / `volumes[F:,G:,H:]` |
+| `210744807870.json`（NVMe） | 写入后**主动删除**（现 404） | 该盘明细里的 `SerialNumber` 是 WMI 的 `001B_448B_48B6_F5C2.`（尾部带点），与 smartctl 口径的 `210744807870` 不同源；按 smartctl SN 建文件会让读端多出一块「无主盘」。命名口径见第 8 节第 6 条 |
+
+写进去的数据边界（也适用于将来任何一次重建）：`SizeGB` 是推导值（WD 2TB→1863.02 GiB 与同 SN 的 `capacity:"2.00 TB"` 一致；Hitachi 120GB→111.79 GiB 与三卷之和吻合）；`lastSeenAt` 只精确到分（`2026-12-23T09:58:00`，秒不可考）；六个离线卷的 `freeSpaceGB` / `usedSpaceGB` / `usagePercent` / `fileSystem` / `label` / `partition` **一律没写**——没测到就不编。
+
 ---
 
 ## 3. 扩展后的结构
@@ -77,7 +91,7 @@
   "lastSeenAt": "2026-12-23T10:25:15+08:00",
   "offlineSince": null,
   "writer": "cpp-daemon/0.9.x",
-  "updatedAt": "2026-12-23T10:25:15+08:00",
+  "statsUpdatedAt": "2026-12-23T10:25:15+08:00",
   "volumeHost": {
     "deviceUuid": "8694cae7-490c-4668-9fb8-929e7d82f80c",
     "deviceName": "vivi-new-laptop",
@@ -114,7 +128,7 @@
 | `lastSeenAt` | `string` | 是 | 最后一次**真实采到**它的时间，ISO 8601 带时区 |
 | `offlineSince` | `string \| null` | 否 | 从何时起看不见；重新出现时删除 |
 | `writer` | `string` | 是 | 最后写入者标识，用于追「谁改的」 |
-| `updatedAt` | `string` | 是 | 本文件最后写入时间 |
+| `statsUpdatedAt` | `string` | 是 | 本文件扩展块最后写入时间。**不要叫 `updatedAt`**：老 SMART 文件里已有 `updatedat`，JSON 键本身大小写敏感，但 PowerShell / .NET 的 `ConvertFrom-Json` 大小写不敏感，两个只差大小写的键会让整份文件解析失败（2026-12-23 实测踩到）。扩展块字段一律避开与老字段的大小写冲突 |
 | `volumeHost` | `object` | 否 | 最近一次采到卷的主机（`deviceUuid` / `deviceName` / `hostname`） |
 | `volumes[]` | `array` | 是（扩展后） | 该盘上的卷，见下；可为空数组（盘在但没分区） |
 
@@ -149,7 +163,7 @@
 ### 4.3 写端署名与合并语义
 
 - 所有写端必须**读-合并-写**，且只写自己这次采到的盘 / 卷；本次没采到的卷保留并标 `online:false`。
-- 必须写 `writer` + `updatedAt`，否则又回到「不知道谁改的」。
+- 必须写 `writer` + `statsUpdatedAt`，否则又回到「不知道谁改的」。
 - `attributes[]`（SMART 原始表）只能由采到 SMART 的写端更新；没采到 SMART 的写端**必须原样保留**，不得置空。
 
 ### 4.4 同一块盘换机插
@@ -201,6 +215,7 @@
 3. **GC / TTL**：`online:false` 超过多久算陈旧？建议 180 天，且 GC 需人工确认（移动硬盘可能一年不插）。
 4. **`volumeId` 何时补**：字段位已占，补值时间未定。
 5. **`type` 分叉风险**：若将来把卷级文件独立成 `type:"volumes"`，读端分类要一起改；当前方案坚持复用 `type:"disk"`。
+6. **一块盘的 SN 有两个值怎么办**（2026-12-23 遇到）：NVMe 那块盘 WMI 报 `001B_448B_48B6_F5C2.`、smartctl（+`disk-serial-override.json`）报 `210744807870`。用 smartctl 值命名 → 与明细 `SerialNumber` 不同源、`buildDiskViews` 挂不上 SMART、还会多出一块无主盘；用 WMI 值命名 → 能挂上，但文件名形如 `001B_448B_48B6_F5C2..json`，且与覆盖表冲突。当前处置是**先不建这份文件**，等命名口径定了再补；倾向：文件名跟 `disk-serial-override.json`（同一套口径），同时在 `serial` 里只留一个权威值，别名关系另存，不要靠文件名猜。
 
 ---
 
@@ -210,4 +225,5 @@
 - home_cloud：`scripts/disk_info.py`（`get_disk_info()` / `save_to_json()`）
 - cpp-daemon：`src/plugins/reporter/reporter.cpp`（`buildDiskPayload` / `mergeKeepingOffline` / `markList` / `diskKeyOf` / `isZeroSerial` / `maybeUploadDisk`）
 - zip-browser：`web/ufs-nodes-reader.js`（`classifyUfsNodes` / `buildDiskView`）、`web/telemetry-offline.js`、`web/host-disks-panel.js`、`web/host-disks-page.js`、`server/data/disk-serial-override.json`
+- 2026-12-23 恢复/补写脚本（zip-browser Agent 工作区，可重跑、带幂等保护）：`restore-host-disks.mjs`（明细重建 + 两份分片）、`fix-case-collision.mjs`（`updatedAt` → `statsUpdatedAt` 改名修补）
 - 相关：[host-disk-info-format.md](./host-disk-info-format.md)（字段定义）、[host-disk-data-map.md](./host-disk-data-map.md)（落点总表）

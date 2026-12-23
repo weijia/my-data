@@ -8,11 +8,12 @@
 
 | 问题 | 答案 |
 |------|------|
-| 卷容量（还剩多少）存在哪？ | **只有一个地方**：`ufs-nodes/{device_uuid}_disks.json` 的 `logical_disks[].SizeGB / FreeSpaceGB / UsedSpaceGB / UsagePercent` |
-| 这份文件有没有副本？ | **没有。** 被覆盖即永久丢失 |
-| 盘级健康 / 温度 / 型号？ | `ufs-nodes/{serial}.json`（SMART，按盘 SN 命名，5 份，2026-06 后停更） |
-| 所有机器都能读、且写入互不覆盖的地方？ | **不存在。** 唯一被多端共享的就是上面那份单文件，也是最容易丢的那份 |
+| 卷容量（还剩多少）存在哪？ | 真身**只有一个**：`ufs-nodes/{device_uuid}_disks.json` 的 `logical_disks[].SizeGB / FreeSpaceGB / UsedSpaceGB / UsagePercent`。备用落点是 `{serial}.json` 的 `volumes[]`，【现状】只有 2 份、且离线卷的水位是空的 |
+| 这份文件有没有副本？ | 磁盘明细**没有**（被覆盖即永久丢失）。分片 `{serial}.json` 天然按盘分文件，但它只覆盖「有 SN 且已建过文件」的盘 |
+| 盘级健康 / 温度 / 型号？ | `ufs-nodes/{serial}.json`（SMART，按盘 SN 命名，5 份，2026-06 后停更；其中 2 份已于 2026-12-23 追加卷级扩展块） |
+| 所有机器都能读、且写入互不覆盖的地方？ | **不存在。** 唯一被多端共享的是磁盘明细单文件（最易丢）；唯一「一块盘一个文件、互不覆盖」的是 `{serial}.json`，但它还没被写端接管 |
 | 页面为什么只有 1 块盘？ | 云端那份文件里只有 1 条记录（2026-12-23 10:21:39 被 daemon 整份覆盖），不是前端丢数据 |
+| 被覆盖过的还能救回来吗？ | 云端**不能**（无目录列举、无版本历史、本机无副本）；但可以按实测快照**重建**。2026-12-23 已重建回 3 盘 7 卷，重建的文件带 `restored_at` / `restored_by` / `restored_note` 三个溯源字段 |
 
 ---
 
@@ -23,9 +24,9 @@
 | 路径 | 内容 | 写端 / 写入语义 | 角色 |
 |------|------|----------------|------|
 | `{device_uuid}_disks.json`（本机 `8694cae7-490c-4668-9fb8-929e7d82f80c_disks.json`） | 一台机的**全部盘 + 卷 + 分区映射 + 容量水位** | cpp-daemon（启动一次 + 每 24h）；zip-browser 面板「上报遥测」也会写；**整份 PUT 覆盖**，12-14 起写前先 GET 做离线保留 | **唯一真身** |
-| `{serial}.json` ×5：`WD-WCAZAK926835`、`W620SWSM`、`MP51B95306882`、`S33JNY1J589326`、`93R7SZ7KS` | 盘级 SMART：型号、SN、总容量字符串、温度、健康、17 条原始属性 | home_cloud `disk_info.py` 一次性转储，2026-06-08/10 后停更；**没有卷级水位** | 补充源（健康/温度）；改造后兼任按盘分片的容量容器，见 [disk-serial-file-format.md](./disk-serial-file-format.md) |
+| `{serial}.json` ×5：`WD-WCAZAK926835`、`W620SWSM`、`MP51B95306882`、`S33JNY1J589326`、`93R7SZ7KS` | 盘级 SMART：型号、SN、总容量字符串、温度、健康、17 条原始属性 | home_cloud `disk_info.py` 一次性转储，2026-06-08/10 后停更；**原本没有卷级水位** | 补充源（健康/温度）；改造后兼任按盘分片的容量容器，见 [disk-serial-file-format.md](./disk-serial-file-format.md) |
+| `{serial}.json` 已追加扩展块的 2 份：`WD-WCAZAK926835.json`、`080305BB2200WBCVZR5C.json` | SMART + `statsV:1` / `sizeGB` / `online` / `lastSeenAt` / `offlineSince` / `volumeHost` / `volumes[]`（卷容量、逐卷在线） | 2026-12-23 手工读-合并-写（`writer:"zip-browser/manual-restore"`）；**写端尚未接这套字段**，`disk_info.py` 一跑仍会抹掉 | 按盘分片的容量落点，方案见 [disk-serial-file-format.md](./disk-serial-file-format.md) |
 | `{uuid}.json`（含本机 `8694cae7-….json`） | 节点心跳 / 控制对象：hostname、内外网 IP、`capabilities` / `inbox` / `mqtt` | 心跳约 15 分钟一次，读-合并-写回 | 主机身份来源，**不含任何容量字段** |
-| （提案）`{serial}.json` 扩展 `volumes[]` | 卷级 `sizeGB` / `freeSpaceGB` / `online` / `lastSeenAt` | 待实现 | 计划中的「按盘分片」容量落点，见 [disk-serial-file-format.md](./disk-serial-file-format.md) |
 
 ### B. 数据组（同步组分发；本机副本 `C:\codes\nodejs\folders`）
 
@@ -74,8 +75,16 @@
 | 09:58 | zip-browser 手工上报 | 3 盘 7 卷（含两块 USB 外置盘，`Online:true`） |
 | 10:21:39 | cpp-daemon（旧插件） | **整份覆盖回 1 盘 1 卷**，无 `Online` 字段 |
 | 10:25:15 | cpp-daemon（12-14 插件，重启后） | `phys=1 log=1 keptOffline=0/0/0` —— 上一份里已经没有被抹掉的那两块盘，**没有可保留的对象** |
+| 11:17:05 | zip-browser 手工重建（方案 B：按 09:58 快照，不插盘重采） | **重建回 3 盘 7 卷**，两块 USB 盘 `Online:false` + `OfflineSince`，顶层加 `restored_at` / `restored_by` / `restored_note` |
 
 > 离线保留保的是「上一份里有、这次没采到」的条目，不是「历史上曾出现过」的条目。所以第一次被整份覆盖之后，历史就没了。
+
+**重建后还留得住吗（2026-12-23 验证）**
+
+- 磁盘明细上报是 **24h 节流 + 启动即试**（`reporter.cpp` 的 `std::chrono::hours(24)`，`lastDiskSuccess_` 只在内存里），所以覆盖是「daemon 重启」触发的；不重启的话，重建的这份能稳到次日 10:25。
+- 用 `web/telemetry-offline.js` 的 `mergeTelemetryKeepingOffline()` 拿云端真实数据跑了一遍「daemon 重启后只剩 1 盘 1 卷」的模拟：`kept={disks:2, volumes:6, mappings:1}`，3 盘 7 卷全在、两块 USB 盘 `Online:false`、`restored_at` 等顶层字段也保留。
+- C++ 侧 `mergeKeepingOffline` 是同一套语义（12-14 版已部署），但**还没在真实重启中观测到 `keptOffline>0`**；下一次 daemon 重启或次日 10:25 那次上报是第一个真实检验点，核对日志 `keptOffline=` 应为 `2/6/6`。
+- 已被覆盖掉的「当时还剩多少空间」这类数字**无法恢复**（没测到就不编，离线卷的 `FreeSpaceGB` / `UsedSpaceGB` 一律留空）。
 
 ---
 

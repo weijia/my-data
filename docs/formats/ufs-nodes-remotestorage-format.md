@@ -45,7 +45,7 @@
 |------|------|------|
 | 主机明细 `{device_uuid}_disks.json` | 若干（每台跑 cpp-daemon 的机器一个） | 本机那份 `8694cae7-…_disks.json` 当天被覆盖过两次，见下 |
 | 节点心跳 / 节点控制 `{uuid}.json` | 多数 | **不含磁盘容量字段**（`build_time` / `capabilities` / `external_ip` / `hostname` / `inbox` / `internal_ips` / `mqtt` / `name` / `os` / `status` / `version`） |
-| SMART 档案 `{serial}.json` | 5（`WD-WCAZAK926835` / `W620SWSM` / `MP51B95306882` / `S33JNY1J589326` / `93R7SZ7KS`） | Last-Modified 全在 2026-06-08 / 06-10，已停更；字段局限见 [host-disk-info-format.md](./host-disk-info-format.md) 第 2 节 |
+| SMART 档案 `{serial}.json` | 5（`WD-WCAZAK926835` / `W620SWSM` / `MP51B95306882` / `S33JNY1J589326` / `93R7SZ7KS`），**另有 1 份 2026-12-23 新建**（`080305BB2200WBCVZR5C`） | 5 份的 Last-Modified 全在 2026-06-08 / 06-10，已停更；其中 `WD-WCAZAK926835` 与新建那份已追加 `statsV:1` / `volumes[]` 扩展块（手工补写）。字段局限见 [host-disk-info-format.md](./host-disk-info-format.md) 第 2 节，扩展见 [disk-serial-file-format.md](./disk-serial-file-format.md) 第 2.1 节 |
 
 #### 谁写谁覆盖：`{device_uuid}_disks.json` 是单写者文件，但有两个写端
 
@@ -54,6 +54,8 @@
 两个写端自 12-14 起共用同一套离线字段：`Online`（本次是否采到）/ `LastSeenAt`（最后真实采到的时间）/ `OfflineSince`（从何时起看不见），三张列表各记一套；`host_info.device_uuid` 不一致时绝不合并。细节见 [host-disk-info-format.md](./host-disk-info-format.md) 第 3.3 节末尾的「离线保留字段」。
 
 > 单文件的根本限制：离线保留只能保「上一份里已经有」的条目，被整份覆盖抹掉的盘不会自己回来。改造方向（复用 `{serial}.json` 做按盘分片）见 [disk-serial-file-format.md](./disk-serial-file-format.md)，落点与覆盖全景见 [host-disk-data-map.md](./host-disk-data-map.md)。
+
+2026-12-23 11:17 已按 09:58 快照把本机那份明细重建回 3 盘 7 卷（两块 USB 盘 `Online:false`，顶层带 `restored_at` / `restored_by` / `restored_note`），并给 `WD-WCAZAK926835.json` / `080305BB2200WBCVZR5C.json` 补上了卷级扩展块；重建后能否继续留得住，见 [host-disk-data-map.md](./host-disk-data-map.md) 第 3 节。
 
 ## 节点数据对象 (Node Object)
 
