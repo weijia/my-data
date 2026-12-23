@@ -2,7 +2,7 @@
 
 本文定义一份**跨系统的设备身份归并表**：把同一个真实设备在不同系统里出现的不同名字，统一指向一个规范设备实体，从而支持双向查询「这个名字是哪台设备」与「这台设备在所有系统里都叫什么」。
 
-> 这是**新增的格式定义**，目前尚未有生产者/消费者实现；"由谁维护写入"与"自动归并策略"尚未得出结论，见第 8 节。本文只定义数据结构与查询语义，不假定任何写入方的实现细节。
+> 本文定义数据结构与查询语义。zip-browser 已实现三个**手工生产者/消费者**：`SN → volumeId` 映射（`volume` 实体的 `serial` alias）、`别名 device_uuid → 规范 device_uuid` 归并（`host` 实体的 `deviceUuid` alias）、磁盘标识归并（`disk` 实体，SN 或磁盘 UUID 均可作别名）；第 9 节说明实现。自动归并、遥测自动写入仍未实现，见第 8 节。
 
 ---
 
@@ -28,6 +28,7 @@
 |----------------|-------------|------|-----------|
 | `volume`（磁盘卷） | `volumeId` | 盘根 `.dir-struct-id`（UUID v4） | 跨 OS / 跨协议稳定，已是文件语义层主键 |
 | `host`（主机） | `device_uuid` | `UfsConfig.get_device_uuid()` | 主机级稳定标识，遥测体系已使用 |
+| `disk`（物理磁盘） | 用户选定的一个标识（SN 或磁盘 UUID） | SMART `serial` / `uuid`，或遥测 `physical_disks[].SerialNumber` | 同一块盘在 SMART（UUID + SN）与主机明细（SN）里标识不同；不新建独立 UUID，复用其中一个原值 |
 | `network`（网络网盘） | 后端 `id` | zen-fs-config 后端描述符 `backends/{id}.json` 的 `id`（组内唯一，如 `webdav-<时间戳>`） | 网盘没有 volumeId / device_uuid；后端 `id` 是唯一稳定标识，`name` / `label` 只是显示名 |
 
 `volumeId` 优先于 `device_uuid`：当一条记录同时具备两者时，以卷身份入表，`device_uuid` 作为 alias / link 保留。
@@ -89,7 +90,7 @@
 | `v` | number | 是 | 格式版本，当前 `1` |
 | `updatedAt` | string | 是 | 整表最近更新时间，ISO 8601 |
 | `devices[].id` | string | 是 | 规范设备 ID，按第 2 节规则取值；表内唯一 |
-| `devices[].type` | enum | 是 | `volume` / `host` / `network` |
+| `devices[].type` | enum | 是 | `volume` / `host` / `disk` / `network` |
 | `devices[].primaryName` | string | 是 | 规范显示名，仅用于展示，不参与身份判定 |
 | `devices[].aliases` | array | 是 | 该设备的所有已知名字，见 4.3 |
 | `devices[].links` | object | 否 | 指向其他粒度实体的软关联，见 4.4 |
@@ -111,6 +112,7 @@
 | `volumeId` | `.dir-struct-id` UUID | [dir-struct-manifest-format.md](./dir-struct-manifest-format.md)、[file-list-format.md](./file-list-format.md) |
 | `volumeKey` | `sanitizeKey(volumeId)` | file-tags / folder-deepen 文件名前缀 |
 | `serial` | 磁盘 SMART `SerialNumber` | [host-disk-info-format.md](./host-disk-info-format.md) |
+| `diskUuid` | 磁盘 SMART 记录的随机 `uuid`（每次采集变化，仅作别名） | host-disk-info-format.md §2 |
 | `deviceUuid` | `UfsConfig.get_device_uuid()` | host-disk-info 遥测 |
 | `hostname` | `os.hostname()` / `host_name` / `device_name` / `source` / `part.id` | 清单、file-list、遥测 |
 | `volumeLabel` | NTFS `VolumeName` | host-disk-info 逻辑盘 |
@@ -202,6 +204,31 @@
 2. **冲突处置流程**：第 6 节只规定「不自动归并」，具体如何裁决、由谁裁决未定义；当前实现遇到冲突是保留先到者、不抛错。
 3. **分片的 machineId 取值**：文件名里的 `<machineId 前 8 位>` 用哪台机的哪个 ID 生成（与 `device_uuid` 的关系）尚未统一规定。
 4. **遥测补 `volumeId`**：[disk-data-overview.md](./disk-data-overview.md) 第 5 节提到的采集侧改造仍是待办；在补齐之前，遥测只能通过 serial / deviceUuid alias 与注册表关联。
+
+---
+
+## 9. 已实现：zip-browser 的三个手工生产者
+
+三个都只写**用户手工确认**的映射，不做自动归并（第 6 节）。实现集中在 `web/device-store.js`；`web/device-registry-store.js` 只是 re-export 兼容层，不含逻辑。
+
+| 生产者 | 写入函数 | 实体与别名 | 冲突规则 |
+|--------|----------|-----------|----------|
+| SN → `volumeId` | `upsertVolumeMapping()` | `type:"volume"`，`id=volumeId`；`serial` alias（`source:"user"`），附 `hostname` / `driveLetter` / `deviceUuid` alias 与 `links` | 同一 SN 已挂其它卷 → 拒绝并提示先删旧映射；删除走 `removeVolumeMapping()`（移除 `serial` alias，实体无其它 alias / links 时整条删除） |
+| 主机 UUID 归并 | `upsertHostAlias()` | `type:"host"`，规范 ID = 用户选定的 `device_uuid`（第 2 节：不新建 UUID）；规范与别名都以 `kind:"deviceUuid"` alias 挂上 | 同一别名 UUID 已指向别的规范 UUID → 拒绝；删除走 `removeHostAlias()` |
+| 磁盘标识归并 | `upsertDiskAlias()` / `upsertDiskIdentity()` | `type:"disk"`，规范 ID = 用户选定的一个原值（SN 或 SMART `uuid`）；每个标识按值形态记 `kind:"serial"` 或 `kind:"diskUuid"` alias | 规则同上；删除走 `removeDiskAlias()` |
+
+存储就是第 3 节的分片：数据同步组根下 `/device-registry/<hostname>-<machineId 前 8 位>.json`（`shardName()`、`partitionRegistry()`），只写自己那一片；旧单文件 `/device-registry.json` 只作迁移来源。
+
+**消费路径**
+
+- 索引：`web/device-indexes.js` 的 `hostAliasIndex()` 等提供 SN→卷、别名→规范 ID、卷↔盘归属的只读索引。
+- 主机会并：`mergeHostsWithVolumes()`（`web/host-disk-merge.js`）先按 `hostAliasIndex()` 把多台遥测主机归一成一台（磁盘按 SN 去重、主机名与在线状态取各来源有效值），再用规范主机匹配清单卷；写回的 `hosts[]` 带 `aliasUuids[]` 记录被归并的旧 UUID。
+- 磁盘合并：`applyDiskAliases()` 在主机别名归并之后运行，把同一主机内命中同一规范磁盘标识的盘视图合为一块（逻辑分区按盘符合并），磁盘带 `diskId`（规范标识）与 `aliasIds`（归并进来的全部标识）；因此用任一别名做 SN→volumeId 映射也能命中。
+- 产出两种视图一并写回数据组 `/host-disks/host-disks.json`：卷视图（`volumes[]`，结构不变）与主机层级树（`hosts[] → disks[] → volumes[]` + `orphans[]`），`hosts[].disks[]` 带 `diskId` / `diskUuid` / `aliasIds`。这样「主机 → 磁盘 → 卷 → 文件列表 / 标签 / 缓存」在同一 `volumeId` 上贯通。
+
+> 两种同名字段的语义不同，清洗时按实体 `type` 分域去重：`volume` 上的 `serial`（SN→卷的键）vs `disk` 上的 `serial`（同一块盘的多个 SN）；`volume` 上的 `deviceUuid`（该卷来自哪台主机）vs `host` 上的 `deviceUuid`（同一主机的旧 UUID）。同一 SN 可以同时是卷映射的键和磁盘合并的别名。
+
+**面板流程（SN → volumeId）**：面板读 RS 遥测与 v2 卷清单 → 按「主机名 + 盘符」软关联产出含 `serial` 的候选（`confidence: medium`）→ 用户点「采纳为 SN 映射」或手工填 SN / volumeId → 写入注册表 → 归并时该实体 `matchBy` 升为 `manual-sn`、`confidence: high`，优先于软关联；SN 在遥测中查不到时标 `manual-sn-unverified`，不虚报匹配。
 
 ---
 
