@@ -60,6 +60,13 @@
 
 写进去的数据边界（也适用于将来任何一次重建）：`SizeGB` 是推导值（WD 2TB→1863.02 GiB 与同 SN 的 `capacity:"2.00 TB"` 一致；Hitachi 120GB→111.79 GiB 与三卷之和吻合）；`lastSeenAt` 只精确到分（`2026-12-23T09:58:00`，秒不可考）；六个离线卷的 `freeSpaceGB` / `usedSpaceGB` / `usagePercent` / `fileSystem` / `label` / `partition` **一律没写**——没测到就不编。
 
+**同一批重建漏掉的第二样东西：`disk_partition_mappings`。** 读端 `web/ufs-nodes-reader.js` 的 `buildLogical()` 是靠这张表（`PhysicalDiskSerial` / `PhysicalDisk` + `LogicalDisk`）把 `logical_disks` 挂到具体某块盘上的；表里只剩 NVMe 的 C: 一条，六个离线卷就挂不上盘，页面退化成「只在 /ufs/ 快照里记过」的行 → 容量未知。当天 12:0x 补了 6 条（`PhysicalDisk`=`\\.\PHYSICALDRIVE1/2`、盘符、型号、SN 都来自 09:58 快照；`Partition` 序号当时没记录，**字段省略不编**），并在卷记录上加了 `PhysicalDisk` / `PhysicalDiskSerial` 作为冗余。
+
+两个连带结论：
+
+1. **写端的映射 key 依赖 `Partition`**：`reporter.cpp` 的 `mapKeyOf()` 要求 `PhysicalDisk` + `Partition` + `LogicalDisk` 三者都非空才给 key，空的会在下一次合并里被丢掉（`markList()` 跳过空 key）。所以缺 `Partition` 的映射能“今天有效”，但 daemon 下次重启上传后可能被清掉——这也是把挂靠关系冗余写进卷记录的原因。要长期成立，`mapKeyOf` 应退化成 `PhysicalDisk + LogicalDisk`（盘符在单机内唯一，`Partition` 反而会随枚举顺序变），需要改 C++ 并重发插件。
+2. **读端的「剩余」不能把缺失折成 0**：`host-disks-page.js` 原先 `Number(undefined)||0` 会把没测到的 `FreeSpaceGB` 渲染成「剩 0 B」，`usagePercent` 为 `null` 又被 `Number(null)===0` 算成「剩 100%」。已改成显式 `freeKnown`（见该文件 `hasNumber()`），容量照旧显示、剩余写「剩余未知」。
+
 ---
 
 ## 3. 扩展后的结构
