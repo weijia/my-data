@@ -57,6 +57,15 @@
 
 由 `disk_info.py` 采集（依赖 `pySMART.DeviceList`），经 `save_to_json()` 写入 RemoteStorage `ufs-nodes/{serial}.json`，文件名取磁盘序列号。
 
+> **实测现状（2026-12-23 盘点）**：`ufs-nodes/` 下这类文件共 5 个（`WD-WCAZAK926835` / `W620SWSM` / `MP51B95306882` / `S33JNY1J589326` / `93R7SZ7KS`），Last-Modified 全部停在 2026-06-08 / 06-10，之后再无更新。有四处限制，读端不要过度依赖：
+>
+> - `capacity` 只是**盘级总容量的字符串**（如 `"2.00 TB"`），没有 `free` / `used`，回答不了「这个卷还剩多少」；
+> - 粒度是**盘**，而容量展示要的是**卷**；
+> - `host_uuid` 属于 home_cloud 的 uuid 空间（如 `17208145-1074-4696-a572-ec95026e1073`），与明细文件的 `device_uuid` **不同源**，不能按 uuid 挂靠；zip-browser 读端因此改成「只按 SN 一字不差附加 SMART」；
+> - 文件内时间字段互相矛盾：`last_access` 是 2025-06 的值、`timestamp` / `last_updated` 是 2026-05、`createdat` / `updatedat` 写 2026-06-08 —— 说明是一次性转储，**不能拿它判断这块盘上次在线是什么时候**。
+>
+> 结论：这份文件继续做盘级健康 / 温度 / 型号的来源，并在**扩展后**兼任卷级水位的容器（追加 `statsV` / `volumes[]`，原 SMART 字段一个不动），见 [disk-serial-file-format.md](./disk-serial-file-format.md)。落点全景见 [host-disk-data-map.md](./host-disk-data-map.md)。
+
 ### 数据结构
 
 ```json
@@ -397,16 +406,40 @@ WMI 的 SN 还有别的坑：老盘常见全 0（`00000000000000000000`）当「
 
 > 已知现状：本机（RICHARD/surface）与 `vivi-old-desktop` 的 uuid 别名、本机 NVMe 的 SN 双写法已登记；`vivi-old-desktop` 四块盘的 SN 与 WMI 路径在 `laptop-91pr81q2-f7c5b9f3.json` 分片里存在交叉错位（`WD-WCAZAK926835` 挂着 Generic External USB 的型号名与卷，`080305BB2200WBCVZR5C` 挂着 WD20 的路径），与 `device-registry.json` 旧单文件快照的正确配对不一致，尚未修正。
 
+#### 离线保留字段（12-14 起的 `reporter.cpp`）
+
+历史问题：整份 PUT 覆盖，某块盘这次没采到（没插、转不起来）就等于从云端被删掉。12-14 构建起改为「PUT 之前先 GET 上一份」，把本次缺的条目原样留下并标记。三张列表（`physical_disks` / `logical_disks` / `disk_partition_mappings`）各记一套：
+
+| 字段 | 类型 | 语义 |
+|------|------|------|
+| `Online` | `boolean` | 这条记录当前是否可见：本次采到 → `true`；上次有、这次没采到 → `false`，其余字段原样保留 |
+| `LastSeenAt` | `string` | 最后一次**真实采到**它的时间；离线条目沿用旧值 |
+| `OfflineSince` | `string` | 从什么时候开始看不见；重新出现时删除该字段 |
+
+配套两条自我保护：
+
+- **盘身份取 `DeviceID`**（`dev:\\.\physicaldriveN`），没有才退回 `sn:{serial}`，且**全 0 的 SN 不作身份**（`isZeroSerial`）——否则所有读不到 SN 的盘会互相顶掉；
+- **SN 只补空、不改值**：daemon 走 `DeviceIOControl` / WMI，取不到 zip-browser 用 smartctl 补来的真 SN，两边写法还可能不同（NVMe 上 `001B_448B_48B6_F5C2.` vs `210744807870`），若每次都改，读端按 SN 认盘就会来回跳、多出「幽灵盘」。
+
+`host_info.device_uuid` 与上一份不一致时**绝不合并**（不同主机不互相污染），日志里以 `keptOffline=盘/卷/映射` 输出保留了各多少条。
+
+> **版本与实测**：本机部署的 `C:\codes\apps\plugins\reporter.dll` 已是 2026-12-14 19:51 构建（二进制含 `keptOffline` 符号），`cpp-daemon.log` 在 2026-12-23 10:25:15 记录 `phys=1 log=1 keptOffline=0/0/0`。这条日志的含义要看清：**没有可保留的对象**——上一份是 10:21:39 旧版整份覆盖后的「1 盘 1 卷」，那两块 USB 盘已经不在里面。即离线保留只能保「上一份里已有」的条目，保不住已被覆盖抹掉的历史。
+>
+> zip-browser 的手工上报用的是同一套字段与语义（`web/telemetry-offline.js` 的 `mergeTelemetryKeepingOffline` / `markOnline` / `markOffline`），两端字段名一致（大写 `Online` / `LastSeenAt` / `OfflineSince`），读端用 `entry.Online !== false` 兼容没有该字段的老文档。
+
 ---
 
 ## 4. 存储位置汇总
 
+> 完整落点台账（含数据组、本机配置与日志、历史快照）见 [host-disk-data-map.md](./host-disk-data-map.md)。这里只列本文定义的三类数据的路径。
+
 | 数据 | 存储后端 | 路径 / 命名 |
 |------|----------|-------------|
 | 主机状态心跳 | RemoteStorage | `ufs-nodes/{device_uuid}.json` |
-| 磁盘 SMART | RemoteStorage | `ufs-nodes/{disk_serial}.json` |
-| 主机+磁盘明细（cpp-daemon，启动时 + 每 24h） | RemoteStorage | `ufs-nodes/{device_uuid}_disks.json` |
+| 磁盘 SMART | RemoteStorage | `ufs-nodes/{disk_serial}.json`（5 份，2026-06 后停更；另有 1 份 2026-12-23 新建） |
+| 主机+磁盘明细（cpp-daemon，启动时 + 每 24h） | RemoteStorage | `ufs-nodes/{device_uuid}_disks.json`（**一台机的全部盘挤在一个文件里，整份覆盖**） |
 | 主机+磁盘明细（zip-browser 手动「上报遥测」） | RemoteStorage | `ufs-nodes/{device_uuid}_disks.json`（与上一行同一个文件，互不感知） |
+| 盘级 + 卷级统计（`{serial}.json` 扩展块，2026-12-23 已首次落地 2 份） | RemoteStorage | `ufs-nodes/{serial}.json` 追加 `statsV` / `volumes[]`，见 [disk-serial-file-format.md](./disk-serial-file-format.md) |
 | 主机+磁盘明细快照 | 本地磁盘 | `O:\app_data\disks\disk_info_{device_name}_{YYYYMMDD_HHMMSS}.json` |
 | 主机最新明细 | 本地磁盘 | `O:\app_data\disks\disk_info_{device_name}_latest.json` |
 | 多主机合并 | 本地磁盘 | `O:\app_data\disks\all_hosts_disk_info.json` |

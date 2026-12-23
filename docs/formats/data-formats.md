@@ -21,8 +21,10 @@ my-data/
 │   ├── utags-bookmark-format.md       # utags 书签格式索引
 │   ├── kids-point-format.md           # kids-point 格式索引
 │   ├── my-quant-strategy-format.md    # my-quant 策略格式索引
+│   ├── host-disk-data-map.md         # 主机与磁盘数据落点总表（唯一入口：谁存在哪儿、谁覆盖谁）
 │   ├── host-disk-info-format.md       # 主机与磁盘信息格式（home_cloud 采集）
 │   ├── disk-data-overview.md          # 磁盘/目录/文件数据总览（四套体系 + volumeId 身份映射 + 当前断点）
+│   ├── disk-serial-file-format.md     # 按磁盘序列号的文件（ufs-nodes/{serial}.json：SMART + 卷水位，复用方案）
 │   ├── mqtt-config-string-format.md   # MQTT 连接配置字符串（mqtthub 风格 key=value&…，跨系统交换格式）
 │   ├── dir-struct-manifest-format.md  # 目录结构清单（dir-struct-gen 生成 / FluentOS 文件管理器读取）
 │   ├── file-list-format.md            # 文件列表（zip-browser 生成的扁平文件元数据）
@@ -65,7 +67,9 @@ my-data/
 | `config/window_config.json` | 窗口配置 | [config-formats.md](./config-formats.md#1-窗口配置) |
 | `config/webdav_config.json` | WebDAV 连接配置 | [config-formats.md](./config-formats.md#2-webdav-连接配置) |
 | `ufs-nodes/{uuid}.json`（主机状态）/ `ufs-nodes/{uuid}_disks.json`（cpp-daemon 磁盘明细，启动时 + 每 24h）/ `O:\app_data\disks\*` | 主机与磁盘信息（home_cloud + cpp-daemon 两个生产者） | [host-disk-info-format.md](./host-disk-info-format.md) |
+| —（**唯一入口**：所有主机 / 磁盘 / 卷相关存储位置的落点总表） | 谁存在哪儿、谁写、覆盖还是合并、丢了能不能找回来 | [host-disk-data-map.md](./host-disk-data-map.md) |
 | —（跨格式总览，非单一文件） | 磁盘/目录/文件四套体系、volumeId 身份映射、当前断点 | [disk-data-overview.md](./disk-data-overview.md) |
+| `ufs-nodes/{serial}.json` 追加 `statsV` / `volumes[]`（**提案，未实现**） | 复用按盘 SN 命名的单盘文件承载卷水位：一块盘一个文件，写端只写自己采到的盘 | [disk-serial-file-format.md](./disk-serial-file-format.md) |
 | `/device-registry/identities`（zen-fs-config 配置键） | 设备身份注册表：多系统异名归并到规范设备 ID（待实现） | [device-identity-registry.md](./device-identity-registry.md) |
 | `app_data/chat-exports/{YYYY-MM}/`（含 `images/`、`videos/`、`chat_{YYYY-MM}.html`；根目录另有 `download_state.json` / `media_index.json` 下载器台账） | 聊天记录离线存档（home_cloud download_chat_media） | [chat-record-format.md](./chat-record-format.md) |
 | `app_data/{平台}/account-profiles.json`（外部盘 `O:\app_data\{平台}\account-profiles.json`） | 跨平台账号公开属性缓存（性别/地区） | [account-profile-cache-format.md](./account-profile-cache-format.md) |

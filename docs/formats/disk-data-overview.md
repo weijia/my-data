@@ -4,6 +4,8 @@
 
 > 结论先行：`volumeId` 已经是**文件语义层**（目录树 / 文件列表 / 标签 / 深挖标记 / 本机缓存）的统一主键，但还不是**全局主键**——home_cloud 的磁盘遥测使用另一套身份，尚未接入。
 >
+> 「容量」是另一条链：卷容量只有一个来源——主机上报的 `ufs-nodes/{device_uuid}_disks.json` 里的 `logical_disks[].SizeGB`；而这个文件是「一台机的全部盘挤在一个文件里、整份覆盖」。谁漏采、谁后写，结果就是谁说了算。落点与覆盖的完整台账在 [host-disk-data-map.md](./host-disk-data-map.md)（唯一入口），本文只在第 7–8 节留结论与改造方向。
+>
 > 把各系统里的不同名字归并到同一真实设备的格式已定义：[device-identity-registry.md](./device-identity-registry.md)（`volumeId` > `device_uuid` > 后端 `id` 的规范 ID 选择、多 alias 映射、zen-fs-config 配置键存储）。**已有 zip-browser 手工 SN→volumeId 的生产者/消费者实现**（见该文档第 9 节），自动归并与其它来源写入仍待实现。
 
 ---
@@ -79,6 +81,9 @@
 2. **主机身份两套**：清单侧 `source = os.hostname()`，遥测侧主机 = `device_uuid`，缺少自动映射；同一主机名重名即混淆。归并格式见 [device-identity-registry.md](./device-identity-registry.md)，已有手工写入路径（用户把 SN 映射到 volumeId 时一并记录 hostname / deviceUuid），但自动映射仍未实现。
 3. **回退链不稳定**：见第 2 节，回退到「卷序列号 / 主机::盘符」的条目不具备跨主机一致性。
 4. **配置键是另一套索引**：zen-fs-config 的 `/drive-cache`、`/file-copy-refs`、`/file-list-selection`、`/manifest-selection` 按配置键或路径索引，不走 volumeId（虽然 `/drive-cache` 的每条 entry 带 `volumeId` 字段）。
+5. **写入模型是「单文件 + 整份覆盖」**：一台主机的全部盘挤在一个 `ufs-nodes/{device_uuid}_disks.json` 里，任何写端漏采一块盘，就等于对这台机做了一次「少了一块盘」的删减声明。离线保留只能保住**上一份里已经存在**的条目，被覆盖抹掉之后再也补不回来（2026-12-23 实测，见第 8 节）。
+6. **盘身份用会复用的序号**：合并 key 是 `DeviceID`（`\\.\PHYSICALDRIVE1`）与盘符，插拔顺序一变就张冠李戴；两个写端的 key 策略还不一致（zip-browser 优先 SN，cpp-daemon 优先 DeviceID），同一块盘可能被记成两条（`reporter.cpp` 的注释称之为「幽灵盘」）。
+7. **离线条目没有 TTL**：`Online:false` 的盘 / 卷没有过期时间，也没有负责清理的一方，条目只增不减。
 
 ---
 
@@ -107,8 +112,28 @@ zip-browser 新增「主机磁盘」能力，把遥测与清单在**消费侧**�
 
 ---
 
+## 7. 磁盘数据落点与覆盖（已独立成唯一入口）
+
+「谁存在哪儿、谁覆盖谁」不再在本篇维护，统一见 [host-disk-data-map.md](./host-disk-data-map.md)（唯一入口，含四组落点表与写端覆盖矩阵）。这里只留三条与身份相关的结论：
+
+1. **容量只有一个真身**：`ufs-nodes/{device_uuid}_disks.json`，整份覆盖、无副本；数据组 `host-disks/*`、浏览器缓存全是它的合成物或缓存。
+2. **覆盖是实测过的**：2026-12-23 09:58 写进去的 3 盘 7 卷，被 10:21:39 的 daemon 整份覆盖回 1 盘 1 卷；带离线保留的新版 10:25:15 启动时 `keptOffline=0/0/0` —— 上一份里已经没有那两块盘，无对象可保。
+3. **「别的机器看不到」不是同步问题**：换台机器读的是同一份云端文件，记录不在云端就不存在。
+
+---
+
+## 8. 改造方向：复用 `{serial}.json` 做按盘分片
+
+把容量数据从「一台机一个文件」改成「**一块盘一个文件**」，容器直接用已存在的 `ufs-nodes/{serial}.json`（它本来就是按盘 SN 命名的单盘文件）：在保留 SMART 字段的前提下追加 `volumes[]` 与在线状态。格式、四条硬约束（SN 可得性 / 老写端会抹掉新字段 / 写端署名 / 同盘换机）、迁移与验收见 [disk-serial-file-format.md](./disk-serial-file-format.md)。
+
+> 分片只解决「采到的盘不丢」，不解决「采不到」。本机 `phys=1`（两块 USB 外置盘没被 cpp-daemon 采到，而系统 WMI 与 zip-browser `/api/hostinfo` 都能看到 3 盘 7 卷）是另一个独立问题，换 12-14 新版插件后依旧如此，真因尚未定位。
+
+---
+
 ## 数据来源
 
+- [host-disk-data-map.md](./host-disk-data-map.md)（主机与磁盘数据落点总表，唯一入口）
+- [disk-serial-file-format.md](./disk-serial-file-format.md)（`{serial}.json`：SMART + 卷水位，复用方案）
 - [host-disk-info-format.md](./host-disk-info-format.md)（home_cloud 遥测 + cpp-daemon `reporter.cpp` 的 `{uuid}_disks.json`）
 - [dir-struct-manifest-format.md](./dir-struct-manifest-format.md)（dir-struct-gen v2：`.dir-struct-id`、卷分片、合并规则）
 - [file-list-format.md](./file-list-format.md)（zip-browser 文件列表与身份命名空间）

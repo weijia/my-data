@@ -20,7 +20,7 @@
 |------|--------|------|----------|
 | `{device_uuid}.json` | vue-element-admin `nodes.vue` / home_cloud `update_my_status()` / cpp-daemon | 节点对象（本文档），含 `capabilities` / `inbox` / `mqtt` 等控制字段 | 本文档 |
 | `{device_uuid}_disks.json` | cpp-daemon `reporter.cpp`（启动时 + 每 24h）／zip-browser「上报遥测」 | 主机信息 + 物理/逻辑磁盘 + 分区映射，**含每个逻辑盘的 `SizeGB` / `FreeSpaceGB` / `UsedSpaceGB` / `UsagePercent`** | [host-disk-info-format.md](./host-disk-info-format.md) §3、§3.3–§3.6 |
-| `{disk_serial}.json` | home_cloud `scripts/disk_info.py` | 单块磁盘的 SMART 信息（`type:"disk"`，键名为磁盘序列号） | [host-disk-info-format.md](./host-disk-info-format.md) §2 |
+| `{disk_serial}.json` | home_cloud `scripts/disk_info.py`（SMART 原始字段）；zip-browser 手工补写卷级扩展块 | 单块磁盘的 SMART 信息（`type:"disk"`，键名为磁盘序列号）；**2026-12-23 起其中 2 份带 `statsV` / `volumes[]`**（卷容量、逐卷在线），另新建 1 份 | [host-disk-info-format.md](./host-disk-info-format.md) §2；扩展字段与落地记录见 [disk-serial-file-format.md](./disk-serial-file-format.md) §2.1 |
 | `{device_uuid}_mounts.json` | **已取消**（原计划 zip-browser）：本机当前挂载快照 | 不再单独成文件：盘符→`volumeId` 的挂载关系已由数据组的身份注册表承载（`volume` 实体的 `driveLetter` + `hostname` 别名），见 [device-identity-registry.md](./device-identity-registry.md) §4.6 | 不适用 |
 
 分类判据（按顺序看，命中即止）：
@@ -36,6 +36,24 @@
 > **两个 uuid 不是一回事**：`{device_uuid}.json` / `{device_uuid}_disks.json` 的 `device_uuid` 与 `{disk_serial}.json` 的 `host_uuid` 来自不同写端，同一台机器的这两个值通常**不相等**；同一块盘的 SN 在两套写端里也常是两种写法（WMI 在 NVMe 上给 EUI64，不是厂商串）。按 uuid 相等或 SN 字符串相等去关联，会得到「一块盘算成两条、两台机并成一台」的结果，详见 [host-disk-info-format.md](./host-disk-info-format.md) §3.6。
 >
 > **读端认领口径（已实现）**：zip-browser 不再用 `host_uuid` 造主机、也不再要求 SN 字符串相等，而是把两组 `{disk_serial}.json` 先收成一个「未认领 SMART 池」，再按身份注册表的别名去认：注册表里 `host_uuid` 是某主机的别名 → 挂到那台机；SMART 的厂商 SN 是某磁盘的别名 → 补到那块盘；两者都不认识才用 `host_name` 建一台标 `smartOnly` 的临时主机。池子清空是验收标准——未登记的 SMART 会以 `smartLeftovers` 计数暴露出来，而不是静默变成幽灵主机。
+
+#### 目录实况（2026-12-23 盘点）
+
+目录共 24 个文件，按类别：
+
+| 类别 | 数量 | 备注 |
+|------|------|------|
+| 主机明细 `{device_uuid}_disks.json` | 若干（每台跑 cpp-daemon 的机器一个） | 本机那份 `8694cae7-…_disks.json` 当天被覆盖过两次，见下 |
+| 节点心跳 / 节点控制 `{uuid}.json` | 多数 | **不含磁盘容量字段**（`build_time` / `capabilities` / `external_ip` / `hostname` / `inbox` / `internal_ips` / `mqtt` / `name` / `os` / `status` / `version`） |
+| SMART 档案 `{serial}.json` | 5（`WD-WCAZAK926835` / `W620SWSM` / `MP51B95306882` / `S33JNY1J589326` / `93R7SZ7KS`） | Last-Modified 全在 2026-06-08 / 06-10，已停更；字段局限见 [host-disk-info-format.md](./host-disk-info-format.md) 第 2 节 |
+
+#### 谁写谁覆盖：`{device_uuid}_disks.json` 是单写者文件，但有两个写端
+
+这个文件是**整份 PUT 覆盖**（不做读-合并，除非写端自己先 GET 再合并），而写它的不止一个程序：cpp-daemon 的定时上报、zip-browser 面板的「上报遥测」按钮。因此「这台机有几块盘」实际由**最后写的那次采集**决定。2026-12-23 在本机实测到一次完整覆盖：09:58 zip-browser 写入 3 盘 7 卷 → 10:21:39 旧版 daemon 整份覆盖回 1 盘 1 卷 → 10:25:15 已带离线保留的新版 daemon 启动，`keptOffline=0/0/0`（上一份里已经没有那两块盘，无对象可保）。
+
+两个写端自 12-14 起共用同一套离线字段：`Online`（本次是否采到）/ `LastSeenAt`（最后真实采到的时间）/ `OfflineSince`（从何时起看不见），三张列表各记一套；`host_info.device_uuid` 不一致时绝不合并。细节见 [host-disk-info-format.md](./host-disk-info-format.md) 第 3.3 节末尾的「离线保留字段」。
+
+> 单文件的根本限制：离线保留只能保「上一份里已经有」的条目，被整份覆盖抹掉的盘不会自己回来。改造方向（复用 `{serial}.json` 做按盘分片）见 [disk-serial-file-format.md](./disk-serial-file-format.md)，落点与覆盖全景见 [host-disk-data-map.md](./host-disk-data-map.md)。
 
 ## 节点数据对象 (Node Object)
 
